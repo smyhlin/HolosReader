@@ -6247,15 +6247,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             val uri = data.data!!
             bgExecutor.execute {
                 try {
-                    val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    val displayName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                         if (c.moveToFirst()) c.getString(0) else null
-                    }?.substringBeforeLast('.') ?: "ClonedVoice"
+                    }
+                    val name = displayName?.substringBeforeLast('.')?.ifBlank { null } ?: "ClonedVoice"
                     val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: throw IllegalArgumentException(tr("Не вдалося прочитати файл голосу", "Could not read voice file"))
                     val savedFile = CustomVoiceLoader.importCustomVoice(
                         HolosEngineHolder.getCustomVoicesDir(this),
                         name,
                         bytes,
+                        sourceName = displayName ?: uri.lastPathSegment,
                     )
                     prefs.selectedVoice = CustomVoiceLoader.canonicalVoiceId(savedFile)
                     runOnUiThread {

@@ -3,8 +3,10 @@ package com.holos.reader.tts
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
 /**
@@ -22,6 +24,9 @@ object CustomVoiceLoader {
     private const val MAX_NPY_HEADER_BYTES = 65536
     const val CUSTOM_PREFIX = "custom:"
 
+    private val NPY_MAGIC = byteArrayOf(
+        0x93.toByte(), 'N'.code.toByte(), 'U'.code.toByte(), 'M'.code.toByte(), 'P'.code.toByte(), 'Y'.code.toByte(),
+    )
     private val NPY_DESCRIPTOR_FIELD = Regex("""['"]descr['"]\s*:\s*['"]([^'"]+)['"]""")
     private val NPY_FORTRAN_FIELD = Regex("""['"]fortran_order['"]\s*:\s*(True|False)\b""")
     private val NPY_SHAPE_FIELD = Regex("""['"]shape['"]\s*:\s*\(([^)]*)\)""")
@@ -29,15 +34,58 @@ object CustomVoiceLoader {
     /**
      * Parses raw bytes from a `.pt` (PyTorch ZIP), `.npy` (NumPy float32), or raw `.bin` (1024B)
      * file into a validated 256-float voice embedding.
+     *
+     * When [sourceName] is supplied (e.g. the picker's display name), its file extension is used
+     * to reject misnamed files and disambiguate raw 1,024-byte `.bin` vectors whose leading bytes
+     * collide with a ZIP signature.
      */
-    fun parseVoiceBytes(bytes: ByteArray): FloatArray {
-        // 1. Raw 1024-byte float32 binary
-        if (bytes.size == EXPECTED_BYTES && !(bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte())) {
+    @JvmOverloads
+    fun parseVoiceBytes(bytes: ByteArray, sourceName: String? = null): FloatArray {
+        val ext = fileExtension(sourceName)
+
+        // 1. Always recognize NumPy .npy by its magic header before raw size heuristics.
+        //    Validation errors propagate without falling back to raw float32.
+        if (hasNpyMagic(bytes)) {
+            return parseNpy(bytes)
+        }
+        if (ext == "npy") {
+            throw IllegalArgumentException("Некоректний заголовок .npy")
+        }
+
+        // 2. When the picker explicitly reports a .bin file, treat it as raw 1,024-byte float32
+        //    even if the leading bytes happen to match a ZIP signature.
+        if (ext == "bin") {
+            require(bytes.size == EXPECTED_BYTES) {
+                "Некоректний розмір .bin файлу (${bytes.size} байт, очікується $EXPECTED_BYTES)"
+            }
             return readFloatsLE(bytes, 0)
         }
 
-        // 2. PyTorch .pt ZIP archive (magic "PK\x03\x04")
-        if (bytes.size > 30 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()) {
+        // 3. PyTorch .pt ZIP archive (complete 4-byte signature, checked before raw size so
+        //    compressed 1,024-byte archives are never misread as raw float32).
+        if (hasZipSignature(bytes)) {
+            return parsePtArchive(bytes)
+        }
+        if (ext == "pt" || ext == "pth") {
+            throw IllegalArgumentException("Некоректний .pt архів: очікується ZIP-заголовок")
+        }
+
+        // 4. Raw 1,024-byte little-endian float32 fallback when no extension is provided.
+        if (bytes.size == EXPECTED_BYTES) {
+            return readFloatsLE(bytes, 0)
+        }
+
+        throw IllegalArgumentException("Непідтримуваний формат голосу. Підтримуються .pt (з HF Space), .npy та .bin")
+    }
+
+    @JvmOverloads
+    fun importCustomVoice(dir: File, name: String, bytes: ByteArray, sourceName: String? = null): File {
+        val vector = parseVoiceBytes(bytes, sourceName)
+        return saveCustomVoice(dir, name, vector)
+    }
+
+    private fun parsePtArchive(bytes: ByteArray): FloatArray {
+        try {
             ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
@@ -51,20 +99,35 @@ object CustomVoiceLoader {
                     }
                 }
             }
-            throw IllegalArgumentException("У .pt архіві не знайдено тензор data/0 (256 float32)")
+        } catch (e: IOException) {
+            throw IllegalArgumentException("Некоректний .pt архів: ${e.message ?: "помилка ZIP"}", e)
         }
-
-        // 3. NumPy .npy array (magic "\x93NUMPY")
-        if (bytes.size >= 6 && bytes[0] == 0x93.toByte() && String(bytes, 1, 5, Charsets.US_ASCII) == "NUMPY") {
-            return parseNpy(bytes)
-        }
-
-        throw IllegalArgumentException("Непідтримуваний формат голосу. Підтримуються .pt (з HF Space), .npy та .bin")
+        throw IllegalArgumentException("У .pt архіві не знайдено тензор data/0 (256 float32)")
     }
 
-    fun importCustomVoice(dir: File, name: String, bytes: ByteArray): File {
-        val vector = parseVoiceBytes(bytes)
-        return saveCustomVoice(dir, name, vector)
+    private fun hasNpyMagic(bytes: ByteArray): Boolean {
+        if (bytes.size < NPY_MAGIC.size) return false
+        for (i in NPY_MAGIC.indices) {
+            if (bytes[i] != NPY_MAGIC[i]) return false
+        }
+        return true
+    }
+
+    private fun hasZipSignature(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        if (bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) return false
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        return (b2 == 0x03 && b3 == 0x04) ||
+            (b2 == 0x05 && b3 == 0x06) ||
+            (b2 == 0x07 && b3 == 0x08)
+    }
+
+    private fun fileExtension(sourceName: String?): String? {
+        val fileName = sourceName?.trim()?.substringAfterLast('/')?.substringAfterLast('\\') ?: return null
+        val dot = fileName.lastIndexOf('.')
+        if (dot < 0 || dot == fileName.lastIndex) return null
+        return fileName.substring(dot + 1).lowercase(Locale.ROOT)
     }
 
     private fun parseNpy(bytes: ByteArray): FloatArray {
