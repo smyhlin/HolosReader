@@ -25,6 +25,7 @@ class LocalAudiobookStateStore(context: Context) {
         }
         val speed = prefs.getFloat("spd_$bookId", 1.0f).coerceIn(MIN_SPEED, MAX_SPEED)
         val updatedAt = prefs.getLong("ts_$bookId", 0L)
+        val completed = prefs.getBoolean("done_$bookId", false)
         return AudiobookPlaybackState(
             bookId = bookId,
             globalPositionMs = globalPos,
@@ -33,6 +34,7 @@ class LocalAudiobookStateStore(context: Context) {
             playbackSpeed = speed,
             updatedAtMs = updatedAt,
             trackLocalMs = trackLocalMs,
+            completed = completed,
         )
     }
 
@@ -43,6 +45,7 @@ class LocalAudiobookStateStore(context: Context) {
             .putInt("trk_${state.bookId}", state.trackIndex.coerceAtLeast(0))
             .putFloat("spd_${state.bookId}", state.playbackSpeed.coerceIn(MIN_SPEED, MAX_SPEED))
             .putLong("ts_${state.bookId}", if (state.updatedAtMs > 0L) state.updatedAtMs else System.currentTimeMillis())
+            .putBoolean("done_${state.bookId}", state.completed)
         if (state.trackLocalMs >= 0L) {
             editor.putLong("trk_pos_${state.bookId}", state.trackLocalMs)
         }
@@ -52,6 +55,7 @@ class LocalAudiobookStateStore(context: Context) {
     fun clear(bookId: String) {
         prefs.edit()
             .remove("pos_$bookId")
+            .remove("done_$bookId")
             .remove("ch_$bookId")
             .remove("trk_$bookId")
             .remove("trk_pos_$bookId")

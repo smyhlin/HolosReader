@@ -1782,6 +1782,60 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete("bookmarks", "id=?", arrayOf(bookmarkId.toString()))
     }
 
+    enum class AudiobookBookmarkInsertResult { SAVED, ALREADY_EXISTS, FAILED }
+
+    fun addAudiobookBookmark(
+        bookId: String,
+        locator: com.holos.reader.audiobook.AudiobookBookmarkLocator,
+        excerpt: String,
+        locatorJson: String,
+    ): AudiobookBookmarkInsertResult {
+        val db = writableDatabase
+        val posSec = (locator.positionMs / 1000L).toInt().coerceAtLeast(0)
+        return try {
+            db.beginTransaction()
+            try {
+                db.rawQuery(
+                    "SELECT chapter_idx, block_idx, locator_json FROM bookmarks WHERE book_id=?",
+                    arrayOf(bookId),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val existingChapter = c.getInt(0)
+                        val existingBlock = c.getInt(1)
+                        val existingJson = c.getString(2)
+                        val parsed = com.holos.reader.audiobook.AudiobookManifestJson.parseBookmarkLocator(existingJson)
+                        val same = if (parsed != null) {
+                            parsed.trackIndex == locator.trackIndex &&
+                                if (parsed.trackLocalMs >= 0L && locator.trackLocalMs >= 0L) {
+                                    parsed.trackLocalMs == locator.trackLocalMs
+                                } else {
+                                    parsed.positionMs == locator.positionMs
+                                }
+                        } else {
+                            existingChapter == locator.chapterIndex && existingBlock == posSec
+                        }
+                        if (same) return AudiobookBookmarkInsertResult.ALREADY_EXISTS
+                    }
+                }
+                val rowId = db.insert("bookmarks", null, ContentValues().apply {
+                    put("book_id", bookId)
+                    put("chapter_idx", locator.chapterIndex)
+                    put("block_idx", posSec)
+                    put("excerpt", PublicationLocatorResolver.safePrefix(excerpt, 120))
+                    put("created_at", System.currentTimeMillis())
+                    put("locator_json", locatorJson)
+                })
+                if (rowId < 0L) return AudiobookBookmarkInsertResult.FAILED
+                db.setTransactionSuccessful()
+                AudiobookBookmarkInsertResult.SAVED
+            } finally {
+                db.endTransaction()
+            }
+        } catch (_: Throwable) {
+            AudiobookBookmarkInsertResult.FAILED
+        }
+    }
+
     fun addBookmark(
         bookId: String,
         chapterIndex: Int,
