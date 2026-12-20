@@ -58,17 +58,25 @@ internal class ReaderEmotionClient(
     ): ReaderEmotionDecision {
         verify(block)
         val body = block.liveBody()
-        return api.request(
-            "/v1/synthesize-prepared-block",
-            "audio/pcm",
-            body,
-            cancel,
-            maySendText = {
-                if (!mayContinue()) false
-                else mayDispatchRequest?.invoke() ?: true
-            },
-            readTimeoutMillis = 130_000,
-        ) { connection, input ->
+        var busyRetries = 0
+        var emittedPcm = false
+        while (true) {
+            checkActive(cancel, mayContinue)
+            if (mayDispatchRequest != null && !mayDispatchRequest()) {
+                throw java.util.concurrent.CancellationException("cancelled")
+            }
+            try {
+                return api.request(
+                    "/v1/synthesize-prepared-block",
+                    "audio/pcm",
+                    body,
+                    cancel,
+                    maySendText = {
+                        if (!mayContinue()) false
+                        else mayDispatchRequest?.invoke() ?: true
+                    },
+                    readTimeoutMillis = 130_000,
+                ) { connection, input ->
             fun header(name: String) = connection.getHeaderField(name)
             emotionRequire(connection.validEncoding() && connection.mime() == "audio/pcm" &&
                 header("X-Holos-Text-Mode") == READER_PREPARED_TEXT_MODE &&
@@ -98,13 +106,27 @@ internal class ReaderEmotionClient(
                 emotionRequire(total <= cap && (length == null || total <= length))
                 val next = count + trailing
                 val ready = next and -2
-                if (ready != 0) onPcm(buffer.copyOf(ready))
+                if (ready != 0) { emittedPcm = true; onPcm(buffer.copyOf(ready)) }
                 trailing = next - ready
                 if (trailing != 0) buffer[0] = buffer[ready]
             }
             emotionRequire(total > 0 && trailing == 0 && (length == null || total == length))
             checkActive(cancel, mayContinue)
             decision
+                }
+            } catch (e: ReaderApiException) {
+                cancel.check()
+                if (!emittedPcm && e.problem == ReaderApiProblem.BUSY &&
+                    busyRetries < ReaderApiV1.MAX_PRE_START_BUSY_RETRIES &&
+                    mayContinue() && (mayDispatchRequest?.invoke() ?: true)
+                ) {
+                    busyRetries++
+                    val waitSec = (e.retryAfterSeconds ?: 1).coerceIn(1, ReaderApiV1.MAX_PRE_START_RETRY_AFTER_S)
+                    api.sleepCancellable(waitSec * 1000L, cancel)
+                    continue
+                }
+                throw e
+            }
         }
     }
 
