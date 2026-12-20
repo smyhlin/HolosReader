@@ -699,6 +699,7 @@ class LocalAudiobookPlaybackController internal constructor(
     }
 
     override fun resumeIfPaused(): Boolean {
+        var failureMessage: String? = null
         val resumed = synchronized(lock) {
             if (!playingFlag.get() || !pausedFlag.get()) return@synchronized false
             hasAudioFocus = true
@@ -727,9 +728,13 @@ class LocalAudiobookPlaybackController internal constructor(
                     chapterIndexHint = currentChapterIndex,
                 ) ?: AudiobookTimeline.resolveTarget(manifest, currentGlobalPositionMs)
                     ?: return@synchronized false
-                startAtTargetLocked(target, requestService = false)
-                true
+                failureMessage = startAtTargetLocked(target, requestService = false)
+                failureMessage == null
             }
+        }
+        if (failureMessage != null) {
+            completeStartFailure(failureMessage!!)
+            return false
         }
         if (resumed) {
             scheduleTick()
@@ -784,6 +789,7 @@ class LocalAudiobookPlaybackController internal constructor(
     }
 
     override fun onAudioFocusGranted(generation: Long) {
+        var failureMessage: String? = null
         val started = synchronized(lock) {
             if (generation <= 0L || generation != sessionCounter.get() || generation != awaitingFocusGeneration) {
                 return@synchronized false
@@ -793,6 +799,7 @@ class LocalAudiobookPlaybackController internal constructor(
                 awaitingFocusGeneration = 0L
                 return@synchronized false
             }
+            val activeSeq = commandSeq
             awaitingFocusGeneration = 0L
             hasAudioFocus = true
             try {
@@ -803,13 +810,23 @@ class LocalAudiobookPlaybackController internal constructor(
                 syncTrackingAndAudioStateLocked(true)
                 true
             } catch (e: Exception) {
-                hasAudioFocus = false
-                syncTrackingAndAudioStateLocked(false)
-                logWarn("start on focus grant failed", e)
+                val msg = "Unable to play audio track: ${e.message}"
+                if (failAttemptLocked(
+                        expectedSeq = activeSeq,
+                        expectedGeneration = generation,
+                        failedPlayer = mp,
+                        logLabel = "start on focus grant failed",
+                        error = e,
+                    )
+                ) {
+                    failureMessage = msg
+                }
                 false
             }
         }
-        if (started) {
+        if (failureMessage != null) {
+            completeStartFailure(failureMessage!!)
+        } else if (started) {
             scheduleTick()
             refreshMediaService()
             notifyListener()
@@ -892,9 +909,82 @@ class LocalAudiobookPlaybackController internal constructor(
     }
 
     private fun startAtTarget(target: ResolvedPlaybackTarget, requestService: Boolean) {
-        synchronized(lock) {
+        val failureMessage = synchronized(lock) {
             startAtTargetLocked(target, requestService)
         }
+        if (failureMessage != null) {
+            completeStartFailure(failureMessage)
+        } else {
+            notifyListener()
+        }
+    }
+
+    internal fun handleSyncStartFailure(
+        expectedSeq: Long,
+        expectedGeneration: Long?,
+        failedPlayer: AudiobookPlayerBackend?,
+        message: String,
+        error: Throwable? = null,
+    ): Boolean {
+        val handled = synchronized(lock) {
+            failAttemptLocked(
+                expectedSeq = expectedSeq,
+                expectedGeneration = expectedGeneration,
+                failedPlayer = failedPlayer,
+                logLabel = message,
+                error = error,
+            )
+        }
+        if (handled) {
+            completeStartFailure(message)
+        }
+        return handled
+    }
+
+    private fun failAttemptLocked(
+        expectedSeq: Long,
+        expectedGeneration: Long?,
+        failedPlayer: AudiobookPlayerBackend?,
+        logLabel: String,
+        error: Throwable?,
+    ): Boolean {
+        if (commandSeq != expectedSeq) {
+            if (failedPlayer != null && failedPlayer !== player) {
+                detachAndReleaseBackend(failedPlayer)
+            }
+            return false
+        }
+        if (expectedGeneration != null && sessionCounter.get() != expectedGeneration) {
+            if (failedPlayer != null && failedPlayer !== player) {
+                detachAndReleaseBackend(failedPlayer)
+            }
+            return false
+        }
+        if (failedPlayer != null && player != null && player !== failedPlayer) {
+            detachAndReleaseBackend(failedPlayer)
+            return false
+        }
+        logError(logLabel, error)
+        commandSeq++
+        sessionCounter.incrementAndGet()
+        awaitingFocusGeneration = 0L
+        hasAudioFocus = false
+        val releasedPlayer = player
+        releasePlayerLocked()
+        if (failedPlayer != null && failedPlayer !== releasedPlayer) {
+            detachAndReleaseBackend(failedPlayer)
+        }
+        playingFlag.set(false)
+        pausedFlag.set(false)
+        syncTrackingAndAudioStateLocked(false)
+        return true
+    }
+
+    private fun completeStartFailure(message: String) {
+        scheduler.removeCallbacks(tickRunnable)
+        serviceBridge.releaseIfOwner(this, stopService = true)
+        persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
+        listener?.onError(message)
         notifyListener()
     }
 
@@ -909,31 +999,34 @@ class LocalAudiobookPlaybackController internal constructor(
         }
     }
 
-    private fun startAtTargetLocked(target: ResolvedPlaybackTarget, requestService: Boolean) {
+    private fun startAtTargetLocked(target: ResolvedPlaybackTarget, requestService: Boolean): String? {
         val track = manifest.tracks.getOrNull(target.trackIndex)
         if (track == null || track.missing) {
             listener?.onError("Track ${target.trackIndex} is unavailable.")
-            return
+            return null
         }
 
         releasePlayerLocked()
+        // Record the intended retry target before backend allocation so a failed transition
+        // never leaves Play pointing at the tail of the previous track.
+        currentTrackIndex = target.trackIndex
+        currentTrackLocalMs = target.trackLocalMs
+        currentGlobalPositionMs = target.globalPositionMs
+        currentChapterIndex = target.chapterIndex
+        commandSeq++
+        val activeSeq = commandSeq
+
         var mp: AudiobookPlayerBackend? = null
-        try {
+        return try {
             mp = playerFactory.createPrepared(bookFile, track)
             val measuredDur = mp.durationMs.coerceAtLeast(0L)
             if (measuredDur > 0L && track.durationMs <= 0L) {
                 updateTrackDurationInManifest(target.trackIndex, measuredDur)
             }
 
-            commandSeq++
-            val activeSeq = commandSeq
             player = mp
             preparedTrackIndex = target.trackIndex
             isPrepared = true
-            currentTrackIndex = target.trackIndex
-            currentTrackLocalMs = target.trackLocalMs
-            currentGlobalPositionMs = target.globalPositionMs
-            currentChapterIndex = target.chapterIndex
 
             if (target.trackLocalMs > 0L) seekMediaPlayer(mp, target.trackLocalMs)
             bindPlayerCallbacksLocked(mp, activeSeq)
@@ -956,18 +1049,21 @@ class LocalAudiobookPlaybackController internal constructor(
                 refreshMediaService()
             }
             persistState(syncCommit = false, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
+            null
         } catch (e: Exception) {
-            logError("Failed to prepare/start MediaPlayer for track ${track.index}", e)
-            try { mp?.release() } catch (_: Exception) {}
-            player = null
-            isPrepared = false
-            preparedTrackIndex = -1
-            hasAudioFocus = false
-            awaitingFocusGeneration = 0L
-            playingFlag.set(false)
-            pausedFlag.set(false)
-            syncTrackingAndAudioStateLocked(false)
-            listener?.onError("Unable to play audio track: ${e.message}")
+            val msg = "Unable to play audio track: ${e.message}"
+            if (failAttemptLocked(
+                    expectedSeq = activeSeq,
+                    expectedGeneration = null,
+                    failedPlayer = mp,
+                    logLabel = "Failed to prepare/start MediaPlayer for track ${track.index}",
+                    error = e,
+                )
+            ) {
+                msg
+            } else {
+                null
+            }
         }
     }
 
@@ -1163,9 +1259,15 @@ class LocalAudiobookPlaybackController internal constructor(
         isPrepared = false
         preparedTrackIndex = -1
         if (mp != null) {
-            try { mp.stop() } catch (_: Exception) {}
-            try { mp.release() } catch (_: Exception) {}
+            detachAndReleaseBackend(mp)
         }
+    }
+
+    private fun detachAndReleaseBackend(mp: AudiobookPlayerBackend) {
+        try { mp.setOnCompletionListener {} } catch (_: Exception) {}
+        try { mp.setOnErrorListener { _, _ -> false } } catch (_: Exception) {}
+        try { mp.stop() } catch (_: Exception) {}
+        try { mp.release() } catch (_: Exception) {}
     }
 
     private fun scheduleTick() {

@@ -572,7 +572,7 @@ class LocalAudiobookUnitTests {
         }
     }
 
-    private class FakePlayerBackend(
+    private open class FakePlayerBackend(
         val trackIndex: Int,
         override val durationMs: Long,
     ) : AudiobookPlayerBackend {
@@ -1320,6 +1320,205 @@ class LocalAudiobookUnitTests {
         } finally {
             LocalAudiobookPlaybackController.clearRetainedForTest()
         }
+    }
+
+    @Test
+    fun r721_trackTransitionPreparationFailureReleasesServiceAndPreservesRetryTarget() {
+        val manifest = buildThreeTrackManifest(10_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        var failTrack1 = true
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                if (failTrack1 && track.index == 1) {
+                    throw java.io.IOException("corrupt track 1")
+                }
+                return FakePlayerBackend(track.index, track.durationMs).also { created.add(it) }
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val errors = mutableListOf<String>()
+        val persistence = FakeStatePersistence()
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r721-prep",
+            bookFile = File("/tmp/fake.audiobook"),
+            initialManifest = manifest,
+            statePersistence = persistence,
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        ).apply {
+            listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {}
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) { errors.add(message) }
+            }
+        }
+
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        assertEquals(1, created.size)
+        assertTrue(created[0].isPlaying)
+
+        // Tick at 9,500ms on track 0, then complete track 0 into corrupt track 1.
+        created[0].currentPositionMs = 9_500L
+        scheduler.fireOneTick()
+        scheduler.drainPosted()
+        created[0].fireCompletion()
+        scheduler.drainPosted()
+
+        assertFalse("Controller must be stopped after sync prepare failure", ctrl.isPlaying)
+        assertFalse(ctrl.isPaused)
+        assertTrue("No ticks may remain scheduled after failure", scheduler.delayed.isEmpty())
+        assertTrue("Previous track backend must be released", created[0].released)
+        assertTrue("Service ownership must be released", service.boundController == null)
+        assertEquals(1, service.stopServiceCount)
+        assertEquals(1, errors.size)
+        assertEquals("Retry target must be track 1, not track 0 tail", 1, ctrl.snapshot().trackIndex)
+        assertEquals(1, ctrl.snapshot().chapterIndex)
+        assertEquals(10_000L, ctrl.snapshot().globalPositionMs)
+        assertEquals(0L, ctrl.snapshot().trackLocalMs)
+
+        // Repair track 1 and retry: must prepare track 1 at 0ms with fresh focus.
+        failTrack1 = false
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        assertEquals(2, created.size)
+        assertEquals(1, created[1].trackIndex)
+        assertEquals(0L, created[1].lastSeekMs)
+        assertTrue(created[1].isPlaying)
+        assertEquals(2, service.startedSessions.size)
+        assertTrue(service.boundController === ctrl)
+
+        // Also confirm selecting track 2 directly plays track 2 without replaying track 0 tail.
+        ctrl.seekToChapter(2, autoPlay = true)
+        scheduler.drainPosted()
+        assertEquals(3, created.size)
+        assertEquals(2, created[2].trackIndex)
+        assertEquals(0L, created[2].lastSeekMs)
+        assertTrue(created[2].isPlaying)
+    }
+
+    @Test
+    fun r721_focusGrantedStartFailureReleasesServiceAndAllowsCleanRetry() {
+        val manifest = buildThreeTrackManifest(10_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        var failFirstStart = true
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val shouldFail = failFirstStart
+                return object : FakePlayerBackend(track.index, track.durationMs) {
+                    override fun start() {
+                        if (shouldFail) throw IllegalStateException("start rejected")
+                        super.start()
+                    }
+                }.also { created.add(it) }
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val errors = mutableListOf<String>()
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r721-start",
+            bookFile = File("/tmp/fake.audiobook"),
+            initialManifest = manifest,
+            statePersistence = FakeStatePersistence(),
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        ).apply {
+            listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {}
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) { errors.add(message) }
+            }
+        }
+
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+
+        assertFalse("Controller must be stopped after focus-granted start failure", ctrl.isPlaying)
+        assertFalse(ctrl.isPaused)
+        assertTrue("No ticks may remain scheduled after start failure", scheduler.delayed.isEmpty())
+        assertTrue("Failed backend must be released", created[0].released)
+        assertTrue("Service ownership must be released", service.boundController == null)
+        assertEquals(1, service.stopServiceCount)
+        assertEquals(1, errors.size)
+
+        // Retry with working backend requests fresh focus and plays cleanly.
+        failFirstStart = false
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        assertEquals(2, created.size)
+        assertTrue(created[1].isPlaying)
+        assertEquals(2, service.startedSessions.size)
+        assertTrue(service.boundController === ctrl)
+    }
+
+    @Test
+    fun r721_staleStartFailureCannotStopNewerActiveSession() {
+        val manifest = buildThreeTrackManifest(10_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend =
+                FakePlayerBackend(track.index, track.durationMs).also { created.add(it) }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val errors = mutableListOf<String>()
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r721-stale",
+            bookFile = File("/tmp/fake.audiobook"),
+            initialManifest = manifest,
+            statePersistence = FakeStatePersistence(),
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        ).apply {
+            listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {}
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) { errors.add(message) }
+            }
+        }
+
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        val staleGen = service.startedSessions.last()
+        val stalePlayer = created[0]
+
+        // Advance cleanly to track 1.
+        created[0].fireCompletion()
+        scheduler.drainPosted()
+        assertEquals(2, created.size)
+        assertTrue(created[1].isPlaying)
+        val activeRefreshes = service.refreshCount
+
+        // Deliver a stale failure from the earlier attempt: active track 1 must keep playing.
+        val handled = ctrl.handleSyncStartFailure(
+            expectedSeq = 0L,
+            expectedGeneration = staleGen,
+            failedPlayer = stalePlayer,
+            message = "stale failure",
+        )
+        assertFalse(handled)
+        assertTrue(ctrl.isPlaying)
+        assertFalse(ctrl.isPaused)
+        assertTrue(created[1].isPlaying)
+        assertFalse(created[1].released)
+        assertTrue(service.boundController === ctrl)
+        assertEquals(0, service.stopServiceCount)
+        assertTrue(errors.isEmpty())
+        assertEquals(activeRefreshes, service.refreshCount)
     }
 
     private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {
