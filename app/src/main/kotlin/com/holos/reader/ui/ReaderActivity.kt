@@ -1934,7 +1934,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun currentAnchorBlock(): Int {
-    private fun currentAnchorBlock(): Int {
         val bId = book?.id
         val pendingSleep = pendingBackgroundSleepAnchor
         if (pendingSleep != null && pendingSleep.first == bId && pendingSleep.second == chapterIndex) {
@@ -1951,7 +1950,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         } else {
             viewportBlockIndex.coerceAtLeast(0)
         }
-    }
     }
 
     private fun chapterTitleLabel(title: String?, index: Int, totalChapters: Int): String =
