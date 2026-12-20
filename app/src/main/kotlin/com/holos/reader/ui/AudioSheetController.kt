@@ -90,14 +90,18 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - Live interactive voice preview state (Play -> Stop + active border highlight)
  * - Role-based adaptive narration configuration directly in the voice picker
  */
-internal fun selectDefaultRemoteAdaptiveVoices(narrator: String?, group: List<String>): List<String> {
+internal fun selectDefaultRemoteAdaptiveVoices(narrator: String?, group: List<String>): List<String>? {
+    val publicVoices = group.filterNot(::isPrivateServerVoice)
     val selected = narrator?.takeIf { it in group }
-        ?: "holos-uk".takeIf { it in group }
-        ?: group.first()
-    val system = "holos-uk-speaker78".takeIf { it in group && it != selected }
-        ?: group.first { it != selected }
-    val dialogue = "holos-uk-speaker3".takeIf { it in group && it != selected && it != system }
-        ?: group.firstOrNull { it != selected && it != system }
+        ?: "holos-uk".takeIf { it in publicVoices }
+        ?: publicVoices.firstOrNull()
+        ?: return null
+    val publicCandidates = publicVoices.filter { it != selected }
+    val system = "holos-uk-speaker78".takeIf { it in publicCandidates }
+        ?: publicCandidates.firstOrNull()
+        ?: return null
+    val dialogue = "holos-uk-speaker3".takeIf { it in publicCandidates && it != system }
+        ?: publicCandidates.firstOrNull { it != system }
         ?: system
     return listOf(selected, system, dialogue)
 }
@@ -1495,12 +1499,25 @@ class AudioSheetController(
                     val narrator = plan?.voiceIds?.first()
                     val ids = if (plan?.isSingle == false) List(3) { plan.voiceIds.first() } else {
                         val groups = server.compatibleRoleGroups(remote)
-                        val group = groups.firstOrNull { narrator in it } ?: groups.firstOrNull()
+                        val preferredGroup = groups.firstOrNull { narrator in it }
+                        val group = preferredGroup ?: groups.firstOrNull()
                         if (group == null) {
                             voiceChoiceError(tr("Для ролей потрібні два сумісні голоси.", "Adaptive roles need two compatible voices."))
                             return@setOnClickListener
                         }
-                        defaultRemoteAdaptiveVoices(narrator, group)
+                        val selected = if (preferredGroup != null) {
+                            defaultRemoteAdaptiveVoices(narrator, preferredGroup)
+                        } else {
+                            groups.firstNotNullOfOrNull { defaultRemoteAdaptiveVoices(narrator, it) }
+                        }
+                        if (selected == null) {
+                            voiceChoiceError(tr(
+                                "Автопідбір ролей потребував би власного голосу. Оберіть голоси для ролей вручну.",
+                                "Automatic roles would require a private voice. Choose voices for each role manually.",
+                            ))
+                            return@setOnClickListener
+                        }
+                        selected
                     }
                     saveServerVoices(server, remote, ids)
                     return@setOnClickListener
@@ -1879,7 +1896,7 @@ class AudioSheetController(
         refreshSleepSelection()
     }
 
-    internal fun defaultRemoteAdaptiveVoices(narrator: String?, group: List<String>): List<String> =
+    internal fun defaultRemoteAdaptiveVoices(narrator: String?, group: List<String>): List<String>? =
         selectDefaultRemoteAdaptiveVoices(narrator, group)
 
     private fun displayedNarratorVoice(): String? {
