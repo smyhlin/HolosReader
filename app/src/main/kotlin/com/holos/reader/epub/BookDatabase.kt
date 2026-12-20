@@ -1816,32 +1816,38 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     fun deleteBooks(bookIds: Collection<String>) = synchronized(importIndexLock) {
         val records = bookIds.mapNotNull { getBook(it) }
         val db = writableDatabase
-        BookSearchIndex.withBooksInvalidated(bookIds) {
-            db.beginTransaction()
-            try {
-                for (id in bookIds) {
-                    db.delete("bookmarks", "book_id=?", arrayOf(id))
-                    BookSearchIndex.clearBookRows(db, id)
-                    AnnotationStore.clearForBook(db, id)
-                    LibraryOrganizationStore.clearForBook(db, id)
-                    com.holos.reader.dictionary.VocabularyStore.clearForBook(db, id)
-                    com.holos.reader.glossary.GlossaryStore.clearForBook(db, id)
-                    SyncLocalStore.resolveBookConflicts(db, id)
-                    db.delete("toc", "book_id=?", arrayOf(id))
-                    db.delete("spine", "book_id=?", arrayOf(id))
-                    db.delete("books", "id=?", arrayOf(id))
+        val deletedIds = (records.map { it.id } + bookIds).distinct()
+        com.holos.reader.remote.RemoteSaveService.withBooksDeleted(deletedIds) { markDeleted ->
+            BookSearchIndex.withBooksInvalidated(bookIds) {
+                db.beginTransaction()
+                try {
+                    for (id in bookIds) {
+                        db.delete("bookmarks", "book_id=?", arrayOf(id))
+                        BookSearchIndex.clearBookRows(db, id)
+                        AnnotationStore.clearForBook(db, id)
+                        LibraryOrganizationStore.clearForBook(db, id)
+                        com.holos.reader.dictionary.VocabularyStore.clearForBook(db, id)
+                        com.holos.reader.glossary.GlossaryStore.clearForBook(db, id)
+                        SyncLocalStore.resolveBookConflicts(db, id)
+                        db.delete("toc", "book_id=?", arrayOf(id))
+                        db.delete("spine", "book_id=?", arrayOf(id))
+                        db.delete("books", "id=?", arrayOf(id))
+                    }
+                    SyncLocalStore.markBooksRemovedForSync(db, records.mapNotNull { it.contentSha256 })
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
                 }
-                SyncLocalStore.markBooksRemovedForSync(db, records.mapNotNull { it.contentSha256 })
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
             }
-        }
-        val offlineDir = File(appCtx.filesDir, "offline_chapters")
-        for (rec in records) {
-            getBookFile(rec).delete()
-            getCoverFile(rec)?.delete()
-            offlineDir.listFiles { f -> f.name.startsWith("${rec.id}_") }?.forEach { it.delete() }
+            // DB deletion committed: cancel/suppress matching Save Audio and delete offline files
+            // while still holding the per-book publish/delete lock (#803).
+            markDeleted()
+            val offlineDir = File(appCtx.filesDir, "offline_chapters")
+            for (rec in records) {
+                getBookFile(rec).delete()
+                getCoverFile(rec)?.delete()
+                offlineDir.listFiles { f -> f.name.startsWith("${rec.id}_") }?.forEach { it.delete() }
+            }
         }
         if (bookIds.isNotEmpty() && appCtx.getDatabasePath("reader_feeds.db").exists()) {
             runCatching {

@@ -2,8 +2,10 @@ package com.holos.reader.remote
 
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 
 internal enum class RemoteSavePhase {
     CONNECTING,
@@ -46,24 +48,51 @@ internal class RemoteSaveHandle(
     val chapterIndex: Int,
     val title: String,
     val emotion: Boolean,
+    private val bookLock: ReentrantLock = ReentrantLock(),
+    private val bookDeletionEpoch: () -> Long = { 0L },
+    private val initialDeletionEpoch: Long = 0L,
 ) {
     private val commitLock = Any()
     val cancelled = AtomicBoolean(false)
     val cancelledByUser = AtomicBoolean(false)
+    val deleted = AtomicBoolean(false)
     val timedOut = AtomicBoolean(false)
     val committed = AtomicBoolean(false)
     val terminated = AtomicBoolean(false)
     val cancellation = ReaderRequestCancellation { cancelled.get() }
 
     fun canCommit(maySendText: () -> Boolean): Boolean =
-        !cancelled.get() && !timedOut.get() && !terminated.get() && maySendText()
+        !cancelled.get() &&
+            !deleted.get() &&
+            !timedOut.get() &&
+            !terminated.get() &&
+            bookDeletionEpoch() == initialDeletionEpoch &&
+            maySendText()
 
-    /** Atomically executes the final visibility publish under [commitLock] and marks committed only if it succeeds (#461). */
-    fun commitWith(maySendText: () -> Boolean, publishReady: () -> Unit): Boolean = synchronized(commitLock) {
-        if (cancelled.get() || timedOut.get() || terminated.get() || !maySendText()) return false
-        publishReady()
-        committed.set(true)
-        true
+    /**
+     * Atomically executes the final visibility publish under the per-book delete/publish lock
+     * and [commitLock], and marks committed only if it succeeds (#461, #803).
+     */
+    fun commitWith(maySendText: () -> Boolean, publishReady: () -> Unit): Boolean {
+        bookLock.lock()
+        try {
+            return synchronized(commitLock) {
+                if (cancelled.get() ||
+                    deleted.get() ||
+                    timedOut.get() ||
+                    terminated.get() ||
+                    bookDeletionEpoch() != initialDeletionEpoch ||
+                    !maySendText()
+                ) {
+                    return@synchronized false
+                }
+                publishReady()
+                committed.set(true)
+                true
+            }
+        } finally {
+            bookLock.unlock()
+        }
     }
 
     fun requestCancel(byUser: Boolean): Boolean = synchronized(commitLock) {
@@ -92,7 +121,18 @@ internal class RemoteSaveCoordinator {
     internal data class FinishResult(
         val status: RemoteSaveStatus,
         val presentedByUi: Boolean,
+        val suppressed: Boolean = false,
     )
+
+    internal data class BookDeleteInvalidation(
+        val cancelledHandle: RemoteSaveHandle?,
+        val clearedStatus: RemoteSaveStatus?,
+    )
+
+    private class BookSaveState {
+        val lock = ReentrantLock()
+        val deletionEpoch = AtomicLong(0L)
+    }
 
     private data class Observer(
         val listener: (RemoteSaveStatus?) -> Unit,
@@ -100,8 +140,58 @@ internal class RemoteSaveCoordinator {
     )
 
     private val lock = Any()
+    private val bookStates = ConcurrentHashMap<String, BookSaveState>()
     private val operationIds = AtomicLong()
     private val observers = LinkedHashMap<(RemoteSaveStatus?) -> Unit, Observer>()
+
+    private fun bookStateFor(bookId: String): BookSaveState =
+        bookStates.computeIfAbsent(bookId) { BookSaveState() }
+
+    /**
+     * Serializes deletion of [bookIds] against final Save Audio publication per book (#803).
+     * Lock order: per-book locks (sorted by bookId) -> coordinator [lock] -> handle commitLock.
+     * Call [markDeleted] only after the database deletion transaction commits.
+     */
+    fun <T> withBooksDeleted(
+        bookIds: Collection<String>,
+        onInvalidated: (BookDeleteInvalidation) -> Unit = {},
+        action: (markDeleted: () -> Unit) -> T,
+    ): T {
+        val sortedIds = bookIds.filter { it.isNotBlank() }.toSortedSet()
+        if (sortedIds.isEmpty()) return action {}
+        val states = sortedIds.map(::bookStateFor)
+        states.forEach { it.lock.lock() }
+        var invalidation: BookDeleteInvalidation? = null
+        var observerSnapshot: List<Observer> = emptyList()
+        try {
+            return action {
+                states.forEach { it.deletionEpoch.incrementAndGet() }
+                var cancelledHandle: RemoteSaveHandle? = null
+                var clearedStatus: RemoteSaveStatus? = null
+                synchronized(lock) {
+                    val current = activeHandle
+                    if (current != null && current.bookId in sortedIds) {
+                        current.deleted.set(true)
+                        current.requestCancel(byUser = false)
+                        cancelledHandle = current
+                    }
+                    val curStatus = status
+                    if (curStatus != null && curStatus.bookId in sortedIds) {
+                        clearedStatus = curStatus
+                        status = null
+                        observerSnapshot = observers.values.toList()
+                    }
+                }
+                invalidation = BookDeleteInvalidation(cancelledHandle, clearedStatus)
+            }
+        } finally {
+            for (state in states.asReversed()) state.lock.unlock()
+            if (observerSnapshot.isNotEmpty()) {
+                observerSnapshot.forEach { it.listener(null) }
+            }
+            invalidation?.let(onInvalidated)
+        }
+    }
 
     @Volatile
     var activeHandle: RemoteSaveHandle? = null
@@ -125,23 +215,38 @@ internal class RemoteSaveCoordinator {
         val handle: RemoteSaveHandle
         val initial: RemoteSaveStatus
         val snapshot: List<Observer>
-        synchronized(lock) {
-            if (activeHandle != null) return null
-            val id = "remote-save-${operationIds.incrementAndGet()}"
-            handle = RemoteSaveHandle(id, bookId, chapterIndex, title, emotion)
-            initial = RemoteSaveStatus(
-                operationId = id,
-                bookId = bookId,
-                chapterIndex = chapterIndex,
-                title = title,
-                message = initialMessage,
-                phase = RemoteSavePhase.CONNECTING,
-                running = true,
-                emotion = emotion,
-            )
-            activeHandle = handle
-            status = initial
-            snapshot = observers.values.toList()
+        val state = bookStateFor(bookId)
+        state.lock.lock()
+        try {
+            synchronized(lock) {
+                if (activeHandle != null) return null
+                val id = "remote-save-${operationIds.incrementAndGet()}"
+                handle = RemoteSaveHandle(
+                    operationId = id,
+                    bookId = bookId,
+                    chapterIndex = chapterIndex,
+                    title = title,
+                    emotion = emotion,
+                    bookLock = state.lock,
+                    bookDeletionEpoch = { state.deletionEpoch.get() },
+                    initialDeletionEpoch = state.deletionEpoch.get(),
+                )
+                initial = RemoteSaveStatus(
+                    operationId = id,
+                    bookId = bookId,
+                    chapterIndex = chapterIndex,
+                    title = title,
+                    message = initialMessage,
+                    phase = RemoteSavePhase.CONNECTING,
+                    running = true,
+                    emotion = emotion,
+                )
+                activeHandle = handle
+                status = initial
+                snapshot = observers.values.toList()
+            }
+        } finally {
+            state.lock.unlock()
         }
         snapshot.forEach { it.listener(initial) }
         return handle
@@ -158,7 +263,7 @@ internal class RemoteSaveCoordinator {
         val snapshot: List<Observer>
         synchronized(lock) {
             val handle = activeHandle?.takeIf { it.operationId == operationId } ?: return null
-            if (handle.cancelled.get() || handle.terminated.get()) return null
+            if (handle.cancelled.get() || handle.deleted.get() || handle.terminated.get()) return null
             val pct = if (total > 0) ((done * 100) / total).coerceIn(0, 100) else null
             updated = RemoteSaveStatus(
                 operationId = handle.operationId,
@@ -215,12 +320,14 @@ internal class RemoteSaveCoordinator {
     fun timeoutActive(expectedOperationId: String?, timeoutMessage: String): FinishResult? {
         val terminalStatus: RemoteSaveStatus
         val snapshot: List<Observer>
+        val wasDeleted: Boolean
         synchronized(lock) {
             val current = activeHandle ?: return null
             if (expectedOperationId != null && current.operationId != expectedOperationId) return null
             if (!current.requestTimeout()) return null
             if (!current.terminated.compareAndSet(false, true)) return null
             activeHandle = null
+            wasDeleted = current.deleted.get()
             terminalStatus = RemoteSaveStatus(
                 operationId = current.operationId,
                 bookId = current.bookId,
@@ -235,8 +342,12 @@ internal class RemoteSaveCoordinator {
                 failure = ReaderSaveException(ReaderSaveStage.POLL, ReaderSaveProblem.TIMED_OUT),
                 emotion = current.emotion,
             )
-            status = terminalStatus
+            status = if (wasDeleted) null else terminalStatus
             snapshot = observers.values.toList()
+        }
+        if (wasDeleted) {
+            snapshot.forEach { it.listener(null) }
+            return FinishResult(terminalStatus, presentedByUi = false, suppressed = true)
         }
         return deliverTerminal(terminalStatus, snapshot)
     }
@@ -271,11 +382,14 @@ internal class RemoteSaveCoordinator {
     ): FinishResult? {
         val terminalStatus: RemoteSaveStatus
         val snapshot: List<Observer>
+        val wasDeleted: Boolean
         synchronized(lock) {
             val current = activeHandle?.takeIf { it.operationId == operationId } ?: return null
             if (!current.terminated.compareAndSet(false, true)) return null
             activeHandle = null
+            wasDeleted = current.deleted.get()
             val effectiveOutcome = when {
+                wasDeleted -> RemoteSaveTerminal.CANCELLED
                 current.committed.get() -> RemoteSaveTerminal.SUCCEEDED
                 current.timedOut.get() -> RemoteSaveTerminal.TIMED_OUT
                 current.cancelled.get() && outcome == RemoteSaveTerminal.SUCCEEDED -> RemoteSaveTerminal.CANCELLED
@@ -299,8 +413,12 @@ internal class RemoteSaveCoordinator {
                 failure = effectiveFailure,
                 emotion = current.emotion,
             )
-            status = terminalStatus
+            status = if (wasDeleted) null else terminalStatus
             snapshot = observers.values.toList()
+        }
+        if (wasDeleted) {
+            snapshot.forEach { it.listener(null) }
+            return FinishResult(terminalStatus, presentedByUi = false, suppressed = true)
         }
         return deliverTerminal(terminalStatus, snapshot)
     }
