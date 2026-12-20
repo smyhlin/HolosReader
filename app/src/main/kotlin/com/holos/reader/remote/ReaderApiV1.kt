@@ -1592,6 +1592,7 @@ internal class ReaderApiV1(
                         val code = connection.readJsonErrorCode(cancel)
                         val problem = when (code) {
                             "contextual_stress_unavailable" -> ReaderApiProblem.CONTEXTUAL_STRESS_UNAVAILABLE
+                            "contextual_invalid_projection" -> ReaderApiProblem.CONTEXTUAL_STRESS_REJECTED
                             "emotion_unavailable" -> ReaderApiProblem.EMOTION_UNAVAILABLE
                             "adaptive_voice_unavailable" -> ReaderApiProblem.ADAPTIVE_UNAVAILABLE
                             "private_voice_unavailable" -> ReaderApiProblem.PRIVATE_VOICE_UNAVAILABLE
