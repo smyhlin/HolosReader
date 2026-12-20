@@ -2546,4 +2546,17 @@ class CriticalSyncIssuesTest {
         id = 1L, bookId = "b1", kind = AnnotationKind.NOTE, noteText = text,
         quote = "Q", spineIndex = 0, blockIndex = 0, startOffset = 0, endOffset = 1,
     )
+
+    @Test
+    fun r682_matchesLegacyWork2AfterUkrainianNfcNormalization() {
+        val decomposedTitle = "І\u0308жак | гай"
+        val decomposedAuthor = "Автор | І\u0308"
+        val composedTitle = "Їжак | гай"
+        val composedAuthor = "Автор | Ї"
+        val rawIncoming = "work2:${decomposedTitle.length}:$decomposedTitle|${decomposedAuthor.length}:$decomposedAuthor"
+        assertTrue(SyncWireCodec.editionGroupIdMatches(composedTitle, composedAuthor, rawIncoming))
+        // Truncated / malformed framing must be rejected
+        assertFalse(SyncWireCodec.editionGroupIdMatches(composedTitle, composedAuthor, "work2:99:$decomposedTitle|1:a"))
+        assertFalse(SyncWireCodec.editionGroupIdMatches(composedTitle, composedAuthor, rawIncoming + "extra"))
+    }
 }
