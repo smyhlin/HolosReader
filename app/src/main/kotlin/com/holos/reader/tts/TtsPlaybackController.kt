@@ -2406,6 +2406,42 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             return offlineChapterFile(context, bookId, chapterIndex, recipe)
         }
 
+        fun offlineChapterCandidates(
+            context: Context,
+            bookId: String,
+            chapterIndex: Int,
+            prefs: ReaderPreferences,
+            blocks: List<ReaderBlock> = emptyList(),
+        ): List<File> {
+            val snapshot = resolveOfflineSnapshot(context, prefs)
+            val digest = if (blocks.isNotEmpty()) AudioCacheRecipe.chapterContentDigest(blocks) else ""
+            val primaryRecipe = if (digest.isNotEmpty()) snapshot.recipe.copy(chapterContentDigest = digest) else snapshot.recipe
+            val primaryFile = offlineChapterFile(context, bookId, chapterIndex, primaryRecipe)
+            if (primaryRecipe.runtimeRevision.isEmpty()) return listOf(primaryFile)
+            val onnxFallbackRecipe = primaryRecipe.copy(runtimeRevision = "")
+            val onnxFallbackFile = offlineChapterFile(context, bookId, chapterIndex, onnxFallbackRecipe)
+            return if (onnxFallbackFile.absolutePath == primaryFile.absolutePath) {
+                listOf(primaryFile)
+            } else {
+                listOf(primaryFile, onnxFallbackFile)
+            }
+        }
+
+        fun resolveValidOfflineChapterFile(
+            context: Context,
+            bookId: String,
+            chapterIndex: Int,
+            prefs: ReaderPreferences,
+            blocks: List<ReaderBlock>,
+        ): File? {
+            val spokenIds = NarrationPlan.spokenBlockIds(blocks)
+            if (spokenIds.isEmpty()) return null
+            val digest = AudioCacheRecipe.chapterContentDigest(blocks).takeIf { it.isNotEmpty() }
+            return offlineChapterCandidates(context, bookId, chapterIndex, prefs, blocks).firstOrNull { candidate ->
+                OfflineAudioCache.validate(candidate, spokenIds, digest) != null
+            }
+        }
+
         fun writeOfflineIndex(idxFile: File, entries: List<OfflineBlockIndex>) {
             val sb = StringBuilder()
             for (e in entries) {

@@ -617,7 +617,10 @@ class AudioSheetController(
             }
             val effectiveOfflineAdaptivePlan = adaptivePlan ?: privateCachePlan
             val chapterDigest = if (remote == null) AudioCacheRecipe.chapterContentDigest(blocks) else ""
-            val wavFile = if (remote == null) getChapterWavFile(blocks) else null
+            val wavCandidates = if (remote == null) {
+                TtsPlaybackController.offlineChapterCandidates(activity, callbacks.getBookId(), callbacks.getChapterIndex(), prefs, blocks)
+            } else emptyList()
+            val wavFile = wavCandidates.firstOrNull()
             val bookId = callbacks.getBookId()
             val chapter = callbacks.getChapterIndex()
             val renderSpeed = prefs.speechSpeed
@@ -628,7 +631,9 @@ class AudioSheetController(
             } else null
             val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
             val legacyFlashSrKey = if (remote != null && flashSr?.combinedPlan != null) server.legacyFlashSrCacheKey(remote) else null
-            val cacheKey = "$bookId:$chapter:$chapterDigest:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${effectiveOfflineAdaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${privateCachePlan != null}:${flashSr?.cacheKey}:$legacyFlashSrKey:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val storageGen = com.holos.reader.tts.OfflineStorageManager.mutationGeneration()
+            val wavStamp = wavCandidates.joinToString(",") { "${it.name}:${it.lastModified()}" }
+            val cacheKey = "$bookId:$chapter:$chapterDigest:$storageGen:$wavStamp:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${effectiveOfflineAdaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${privateCachePlan != null}:${flashSr?.cacheKey}:$legacyFlashSrKey:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             val lookupGen = offlineLookup.beginLookup(cacheKey)
             if (lookupGen != null) {
                 applyPriorOfflineUi(null)
@@ -656,8 +661,9 @@ class AudioSheetController(
                             resolution.current != null
                         }
                     }.getOrDefault(false)
-                    val ok = hasRemote || wavFile != null && spokenIds.isNotEmpty() &&
-                        OfflineAudioCache.validate(wavFile, spokenIds, chapterDigest.takeIf { it.isNotEmpty() }) != null
+                    val ok = hasRemote || (spokenIds.isNotEmpty() && wavCandidates.any { candidate ->
+                        OfflineAudioCache.validate(candidate, spokenIds, chapterDigest.takeIf { it.isNotEmpty() }) != null
+                    })
                     if (offlineLookup.completeLookup(lookupGen, cacheKey, ok, priorOffline)) {
                         activity.runOnUiThread {
                             if (!offlineRendering.get() && !hasDisplayedRemoteSave() && offlineLookup.isCurrent(lookupGen, cacheKey)) {
@@ -2720,7 +2726,9 @@ class AudioSheetController(
                         if (offlineRenderCancel.get()) break
                         val startSample = totalPcmBytes / 2L
                         if (snapshot.adaptiveVoicesEnabled) {
-                            for (seg in AdaptiveVoiceRouter.segmentParagraphWithSpans(b.text, b.langSpans)) {
+                            val segments = AdaptiveVoiceRouter.segmentParagraphWithSpans(b.text, b.langSpans)
+                            val rolePause = FloatArray((outputRate * com.holos.reader.tts.LiveProducerLoop.ROLE_SWITCH_PAUSE_MS) / 1000)
+                            for ((segIdx, seg) in segments.withIndex()) {
                                 if (offlineRenderCancel.get()) break
                                 val route = roleEngines.route(seg.role)
                                 HolosSafeSynthesizer.synthesizeParagraphStreaming(
@@ -2740,6 +2748,9 @@ class AudioSheetController(
                                     bookLang = renderBookLanguage,
                                 ) { chunk ->
                                     writeFloats(roleEngines.toOutput(chunk, route, flashSr != null, outputRate))
+                                }
+                                if (segIdx < segments.lastIndex && !offlineRenderCancel.get()) {
+                                    writeFloats(rolePause)
                                 }
                             }
                         } else {
@@ -2925,7 +2936,13 @@ class AudioSheetController(
     }
 
     fun onActivityResumed() {
-        val status = RemoteSaveService.status ?: return
+        val status = RemoteSaveService.status
+        if (status == null) {
+            if (isVisible()) {
+                lastPlaybackUiState?.let { updateState(it.block, it.playing, it.paused) }
+            }
+            return
+        }
         if (status.running) { applyRemoteSaveStatus(status); return }
         if (!status.resultPresented && status.matchesChapter(callbacks.getBookId(), callbacks.getChapterIndex())) {
             if (presentRemoteSaveTerminal(status)) {

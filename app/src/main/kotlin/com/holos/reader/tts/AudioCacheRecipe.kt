@@ -63,7 +63,7 @@ data class AudioCacheRecipe(
             append("|ctxrev=").append(contextualStressRevision)
             append("|sm=").append(stressOverridesMtime)
             append("|ss=").append(stressOverridesSize)
-            if (adaptiveRoleAssignments.isNotEmpty()) append("|routes=").append(adaptiveRoleAssignments)
+            if (adaptiveRoleAssignments.isNotEmpty()) append("|routes=").append(adaptiveRoleAssignments).append("|rp=").append(LiveProducerLoop.ROLE_SWITCH_PAUSE_MS)
             if (runtimeRevision.isNotEmpty()) append("|runtime=").append(runtimeRevision)
             if (chapterContentDigest.isNotEmpty()) append("|ch=").append(chapterContentDigest)
         }
