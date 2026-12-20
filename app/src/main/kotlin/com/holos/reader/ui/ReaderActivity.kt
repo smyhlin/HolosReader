@@ -2243,6 +2243,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun openAudioSheet() {
         miniPlayerPill.visibility = View.VISIBLE
         val overlayPlaying = mediaOverlayController.isPlaying
+        if (overlayPlaying) {
+            val (posMs, durMs) = mediaOverlayController.currentChapterTimingMs()
+            audioSheet.updateOverlayTimingMs(posMs, durMs)
+        } else {
+            audioSheet.clearOverlayTimingMs()
+        }
         audioSheet.show(
             bookTitle = book?.title.orEmpty(),
             chapterTitle = chapterTitle,
@@ -2499,6 +2505,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun togglePlayPause() {
         if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
             if (mediaOverlayController.isPaused) {
+                internalPreviewAudio.bookPlaybackRequested()
                 ReaderAudioService.requestResume(this)
             } else {
                 ReaderAudioService.clearPendingAutoResume()
@@ -2607,9 +2614,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     saveProgress(target.blockIndex, com.holos.reader.tts.ProgressEvent.CHECKPOINT)
                     if (isUiVisible) {
                         refreshVisibleActiveNarrationBlock(prevActive, target.blockIndex, isWordTick = false)
-                        if (::audioSheet.isInitialized && audioSheet.isVisible()) {
-                            audioSheet.updateState(target.blockIndex, mediaOverlayController.isPlaying, mediaOverlayController.isPaused)
-                            audioSheet.updateActiveWord(target.startOffset, target.endOffset)
+                        if (::audioSheet.isInitialized) {
+                            val (clipPosMs, clipDurMs) = mediaOverlayController.currentChapterTimingMs()
+                            audioSheet.updateOverlayTimingMs(clipPosMs, clipDurMs)
+                            if (audioSheet.isVisible()) {
+                                audioSheet.updateState(target.blockIndex, mediaOverlayController.isPlaying, mediaOverlayController.isPaused)
+                                audioSheet.updateActiveWord(target.startOffset, target.endOffset)
+                            }
                         }
                     }
                 }
@@ -2790,6 +2801,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val b = book ?: return 0L
         val overlay = currentChapterOverlay ?: return 0L
         if (overlay.clips.isEmpty()) return 0L
+        internalPreviewAudio.bookPlaybackRequested()
         controller.stop()
         prefs.audioPlaybackMode = com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
         prefs.mediaOverlaySkipNotes = skipNotes
