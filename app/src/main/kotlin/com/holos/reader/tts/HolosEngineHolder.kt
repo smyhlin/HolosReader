@@ -472,6 +472,7 @@ object HolosEngineHolder {
                 }
             }
             val candidates: List<String> = candidateOrderFor(resolvedAccel)
+            val attemptedPrimary = if (resolvedAccel == EP_QNN) EP_QNN else candidates.firstOrNull()
             for (ep in candidates) {
                 val created = traceTts(TtsTraceStage.ENGINE_INIT) {
                     tryCreateEngine(effectiveModel, bundleDir, wantThreads, ep)
@@ -484,25 +485,16 @@ object HolosEngineHolder {
                         loadedAccelPref = wantAccel
                         loadedRequestedModel = wantModel
                     }
-                    val autoSuffix = if (wantAccel == EP_AUTO) " · Auto" else ""
-                    activeAccelerator = when {
-                        wantAccel == EP_LITERT -> "$ep (LiteRT fallback)"
-                        wantAccel == EP_QNN -> "$ep (QNN fallback)"
-                        ep == EP_NNAPI -> "NNAPI$autoSuffix"
-                        ep == EP_XNNPACK && wantAccel == EP_NNAPI -> "XNNPACK (NNAPI fallback)"
-                        ep == EP_XNNPACK -> "XNNPACK (SIMD)$autoSuffix"
-                        wantAccel == EP_NNAPI -> "CPU (NNAPI fallback)"
-                        wantAccel == EP_XNNPACK -> "CPU (XNNPACK fallback)"
-                        else -> "CPU ($wantThreads th)$autoSuffix"
-                    }
-                    lastFallbackNotice = when {
-                        wantAccel == EP_LITERT -> "LiteRT → $ep"
-                        wantAccel == EP_QNN -> "QNN → $ep"
-                        wantAccel == EP_NNAPI && ep != EP_NNAPI -> "NNAPI → $ep"
-                        wantAccel == EP_XNNPACK && ep != EP_XNNPACK -> "XNNPACK → $ep"
-                        else -> null
-                    }
-                    Log.i(TAG, "Loaded HolosOnnx with EP=$activeAccelerator (pref=$wantAccel, threads=$wantThreads)")
+                    val (label, fallbackNotice) = describeEffectiveAccelerator(
+                        wantAccel = wantAccel,
+                        resolvedAccel = resolvedAccel,
+                        effectiveEp = ep,
+                        threads = wantThreads,
+                        attemptedPrimary = attemptedPrimary,
+                    )
+                    activeAccelerator = label
+                    lastFallbackNotice = fallbackNotice
+                    Log.i(TAG, "Loaded HolosOnnx with EP=$activeAccelerator (pref=$wantAccel, resolved=$resolvedAccel, threads=$wantThreads)")
                     return@acquire created
                 }
             }
@@ -591,6 +583,32 @@ object HolosEngineHolder {
         EP_CPU -> listOf(EP_CPU)
         EP_AUTO -> listOf(EP_XNNPACK, EP_CPU)
         else -> listOf(EP_XNNPACK, EP_CPU)
+    }
+
+    internal fun describeEffectiveAccelerator(
+        wantAccel: String,
+        resolvedAccel: String,
+        effectiveEp: String,
+        threads: Int,
+        attemptedPrimary: String? = if (resolvedAccel == EP_QNN) EP_QNN else candidateOrderFor(resolvedAccel).firstOrNull(),
+    ): Pair<String, String?> {
+        val autoSuffix = if (wantAccel == EP_AUTO) " · Auto" else ""
+        val fallbackSource = when {
+            wantAccel == EP_LITERT -> EP_LITERT
+            resolvedAccel == EP_QNN && effectiveEp != EP_QNN -> EP_QNN
+            attemptedPrimary == EP_NNAPI && effectiveEp != EP_NNAPI -> EP_NNAPI
+            attemptedPrimary == EP_XNNPACK && effectiveEp != EP_XNNPACK -> EP_XNNPACK
+            else -> null
+        }
+        val label = when {
+            fallbackSource == EP_LITERT -> "$effectiveEp (LiteRT fallback)"
+            fallbackSource != null -> "${if (effectiveEp == EP_CPU) "CPU" else effectiveEp} ($fallbackSource fallback)$autoSuffix"
+            effectiveEp == EP_NNAPI -> "NNAPI$autoSuffix"
+            effectiveEp == EP_XNNPACK -> "XNNPACK (SIMD)$autoSuffix"
+            else -> "CPU ($threads th)$autoSuffix"
+        }
+        val notice = fallbackSource?.let { "$it → $effectiveEp" }
+        return label to notice
     }
 
     internal fun filterLoadedProbeReport(report: AccelProbeReport?, expectedFingerprint: String): AccelProbeReport? {
