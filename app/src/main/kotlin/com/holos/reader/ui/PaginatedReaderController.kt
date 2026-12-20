@@ -114,6 +114,7 @@ class PaginatedReaderController(
     private var downY = 0f
     private var downTimeMs = 0L
     private var trackingSwipe = false
+    private var selectionOwnedGesture = false
     private var velocityTracker: VelocityTracker? = null
 
     init {
@@ -153,8 +154,17 @@ class PaginatedReaderController(
             }
 
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    selectionOwnedGesture = hasActiveTextSelection()
+                }
                 val handled = super.dispatchTouchEvent(ev)
+                if (hasActiveTextSelection()) {
+                    selectionOwnedGesture = true
+                }
                 handleTouchEventTracking(ev)
+                if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    selectionOwnedGesture = false
+                }
                 return handled
             }
         }.apply {
@@ -263,6 +273,11 @@ class PaginatedReaderController(
     private fun handleTouchEventTracking(ev: MotionEvent) {
         when (ev.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
+                if (selectionOwnedGesture || hasActiveTextSelection()) {
+                    selectionOwnedGesture = true
+                    trackingSwipe = false
+                    return
+                }
                 velocityTracker?.addMovement(ev)
                 val dx = ev.x - downX
                 val dy = ev.y - downY
@@ -281,7 +296,10 @@ class PaginatedReaderController(
                 val dy = ev.y - downY
                 val width = spreadContainer.width
                 val height = spreadContainer.height
-                if (hasActiveTextSelection()) return
+                if (selectionOwnedGesture || hasActiveTextSelection()) {
+                    trackingSwipe = false
+                    return
+                }
 
                 if (trackingSwipe) {
                     val dir = ChapterSwipePolicy.resolveCommittedDirection(

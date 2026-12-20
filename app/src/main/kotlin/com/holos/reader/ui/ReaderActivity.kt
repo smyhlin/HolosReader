@@ -824,6 +824,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (::audioSheet.isInitialized) {
             audioSheet.onActivityResumed()
         }
+        // R726: Catch up any remote annotation changes applied while stopped or in background.
+        if (book != null && currentBlocks.isNotEmpty()) {
+            refreshChapterAnnotations()
+            if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                paginatedController.refreshVisibleBlocksInPlace()
+            } else if (::blocksAdapter.isInitialized) {
+                blocksAdapter.notifyDataSetChanged()
+            }
+        }
+        // R742: Reconcile Follow audio highlight/position when returning from background.
+        if (activeBlockIndex >= 0 && activeBlockIndex < currentBlocks.size) {
+            if (isPaginatedModeActive() && ::paginatedController.isInitialized) {
+                paginatedController.refreshActiveBlockHighlight(activeBlockIndex, activeBlockIndex, isWordTick = false)
+            } else if (::blocksAdapter.isInitialized) {
+                blocksAdapter.notifyDataSetChanged()
+            }
+        }
         handleRemoteSaveNotificationIntent(intent)
     }
 
@@ -3838,7 +3855,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             target = target,
             tapOffset = tapOffset,
             onSave = { range, hex, note ->
-                val duplicate = AnnotationSelection.findDuplicateRangeAnnotation(existingSpans, range.start, range.end)
+                val freshSpans = runCatching {
+                    val freshAnns = db.listAnnotations(target.book.id)
+                    com.holos.reader.epub.ChapterAnnotationResolver.resolveForChapter(
+                        bookId = target.book.id,
+                        contentSha256 = target.book.contentSha256,
+                        spine = target.spine,
+                        targetSpineIndex = target.spineIndex,
+                        blocks = target.blocks,
+                        allBookAnnotations = freshAnns,
+                    )[target.blockIndex].orEmpty()
+                }.getOrElse { existingSpans }
+                val duplicate = AnnotationSelection.findDuplicateRangeAnnotation(freshSpans, range.start, range.end)
+                    ?: AnnotationSelection.findDuplicateRangeAnnotation(existingSpans, range.start, range.end)
                 if (duplicate != null) {
                     val baseline = ReaderSyncController.captureAnnotationEditBaseline(applicationContext, db, target.book, duplicate)
                     ReaderSyncController.saveAnnotationEdit(applicationContext, db, target.book, baseline, hex, note.ifBlank { duplicate.noteText })

@@ -433,6 +433,35 @@ class ChapterAnnotationState {
     }
 }
 
+/**
+ * R718: Recovers the full selection quote from a validated [PublicationLocator] when a synced
+ * preview quote was truncated at the 512 UTF-16 wire boundary (including surrogate-pair splits).
+ */
+object AnnotationQuoteRecovery {
+    fun recoverFullQuote(
+        quote: String,
+        startOffset: Int,
+        endOffset: Int,
+        locatorJson: String?,
+    ): String {
+        if (startOffset < 0 || endOffset <= startOffset || locatorJson.isNullOrBlank()) return quote
+        val expectedLen = endOffset - startOffset
+        if (quote.length >= expectedLen) return quote
+        val loc = PublicationLocator.fromJson(locatorJson) ?: return quote
+        val locQuote = loc.quote ?: return quote
+        if (locQuote.length != expectedLen) return quote
+        if (loc.startOffset != null && loc.startOffset != startOffset) return quote
+        if (loc.endOffset != null && loc.endOffset != endOffset) return quote
+        if (quote.isEmpty()) return quote
+        if (locQuote.startsWith(quote)) return locQuote
+        if (quote.length >= 2 && Character.isHighSurrogate(locQuote[quote.length - 1])) {
+            val trimmed = quote.dropLast(1)
+            if (trimmed.isNotEmpty() && locQuote.startsWith(trimmed)) return locQuote
+        }
+        return quote
+    }
+}
+
 object AnnotationStore {
     internal const val COLUMNS =
         "id, book_id, kind, color_hex, note_text, quote, spine_idx, block_idx, start_offset, end_offset, locator_json, created_at, updated_at"

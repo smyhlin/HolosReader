@@ -551,16 +551,62 @@ object EpubMediaOverlayParser {
      * Uses the sum of playable clip durations when known, falling back to [MediaOverlayDocument.declaredDurationMs]
      * only when clip durations are unknown (e.g. clips with null `clipEndMs`).
      */
+    /**
+     * R736: Resolves per-clip playable durations using explicit clip ends, optional resolved
+     * audio file durations, and a uniquely determined declared total residual (computed before
+     * filtering skippable notes). Returns null entries when a clip duration remains ambiguous.
+     */
+    fun resolveClipDurationsMs(
+        doc: MediaOverlayDocument,
+        resolvedFileDurationsMs: Map<String, Long> = emptyMap(),
+    ): List<Long?> {
+        val raw = MutableList<Long?>(doc.clips.size) { i ->
+            val clip = doc.clips[i]
+            clip.durationMs ?: clip.audioPath?.let { resolvedFileDurationsMs[it] }?.let { fileDur ->
+                (fileDur - clip.clipBeginMs).coerceAtLeast(0L)
+            }
+        }
+        val unknownIndices = raw.indices.filter { raw[it] == null }
+        val declared = doc.declaredDurationMs
+        if (unknownIndices.size == 1 && declared != null && declared > 0L) {
+            val knownSum = raw.filterNotNull().sum()
+            val residual = (declared - knownSum).coerceAtLeast(0L)
+            if (residual > 0L) {
+                raw[unknownIndices.first()] = residual
+            }
+        }
+        return raw
+    }
+
+    fun hasUnambiguousTimeline(
+        doc: MediaOverlayDocument,
+        skipNotes: Boolean,
+        resolvedFileDurationsMs: Map<String, Long> = emptyMap(),
+    ): Boolean {
+        val durations = resolveClipDurationsMs(doc, resolvedFileDurationsMs)
+        var hasPlayable = false
+        for (i in doc.clips.indices) {
+            val clip = doc.clips[i]
+            if (skipNotes && clip.isSkippable) continue
+            hasPlayable = true
+            if (durations[i] == null) return false
+        }
+        return hasPlayable
+    }
+
     fun computePlayableDurationMs(
         doc: MediaOverlayDocument,
         skipNotes: Boolean,
+        resolvedFileDurationsMs: Map<String, Long> = emptyMap(),
     ): Long {
+        val durations = resolveClipDurationsMs(doc, resolvedFileDurationsMs)
         var playableSum = 0L
         var hasPlayableClip = false
-        for (clip in doc.clips) {
+        for (i in doc.clips.indices) {
+            val clip = doc.clips[i]
             if (skipNotes && clip.isSkippable) continue
             hasPlayableClip = true
-            playableSum += clip.durationMs ?: 0L
+            playableSum += durations[i] ?: 0L
         }
         if (playableSum > 0L) return playableSum
         if (!hasPlayableClip) return 0L
@@ -576,22 +622,25 @@ object EpubMediaOverlayParser {
         clips: List<MediaOverlayClip>,
         chapterPositionMs: Long,
         skipNotes: Boolean,
+        resolvedDurationsMs: List<Long?>? = null,
     ): Pair<MediaOverlayClip, Long>? {
         val targetMs = chapterPositionMs.coerceAtLeast(0L)
         var cursorMs = 0L
         var lastPlayable: MediaOverlayClip? = null
-        for (clip in clips) {
+        var lastPlayableDur = 0L
+        for (i in clips.indices) {
+            val clip = clips[i]
             if (skipNotes && clip.isSkippable) continue
+            val dur = resolvedDurationsMs?.getOrNull(i) ?: clip.durationMs ?: 0L
             lastPlayable = clip
-            val dur = clip.durationMs ?: 0L
+            lastPlayableDur = dur
             if (dur > 0L && targetMs < cursorMs + dur) {
                 return clip to (targetMs - cursorMs).coerceIn(0L, dur)
             }
             cursorMs += dur
         }
         return lastPlayable?.let { last ->
-            val endOffset = (last.durationMs ?: 0L).coerceAtLeast(0L)
-            last to endOffset
+            last to lastPlayableDur.coerceAtLeast(0L)
         }
     }
 

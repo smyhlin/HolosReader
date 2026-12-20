@@ -2262,6 +2262,7 @@ class ReaderSyncCoordinator(
             revision = revision,
             createdAtMs = createdAtMs,
         )
+        ReaderSyncController.notifyAnnotationsChanged(setOf(bookId))
         store.setBookmarkOversizedBytes(scope, syncId, null)
     }
 
