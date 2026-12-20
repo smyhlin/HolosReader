@@ -3,6 +3,7 @@ package com.holos.reader.tts
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -252,5 +253,221 @@ class AccelerationCapabilityTest {
         assertEquals(6, LiteRtBundle.artifacts.size)
         assertTrue(LiteRtBundle.artifacts.all { it.bytes > 0L && it.sha256.length == 64 })
         assertTrue(LiteRtBundle.PINNED_UPSTREAM_BASE_URL.startsWith("https://huggingface.co/patriotyk/HolosTTS/resolve/"))
+    }
+
+    @Test
+    fun supertonicUntestedProbeDoesNotSelectCpuOrDisableProviders() {
+        val fp = "supertonic_3|TestDevice|sdk34|th4|lrtfalse|qnnfalse"
+        val entries = listOf(
+            AccelerationCapability.untestedSupertonicEntry(HolosEngineHolder.EP_CPU, "CPU (4 th)"),
+            AccelerationCapability.untestedSupertonicEntry(HolosEngineHolder.EP_XNNPACK, "XNNPACK (NEON SIMD)"),
+            AccelerationCapability.untestedSupertonicEntry(HolosEngineHolder.EP_NNAPI, "NNAPI"),
+            AccelerationCapability.untestedSupertonicEntry(HolosEngineHolder.EP_QNN, "Qualcomm QNN"),
+            AccelBackendBenchmark(
+                epKey = HolosEngineHolder.EP_LITERT,
+                detailLabel = "LiteRT GPU",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Комплект LiteRT сумісний лише з моделями HolosTTS.",
+                reasonEn = "LiteRT bundle is only compatible with HolosTTS models.",
+            ),
+        )
+        val report = AccelerationCapability.buildProbeReport(
+            fingerprint = fp,
+            timestampMs = 1734300000000L,
+            socSummary = "Qualcomm / SM8650 / qcom",
+            entries = entries,
+        )
+
+        assertEquals("", report.recommendedEp)
+        assertEquals("", report.recommendedLabel)
+        assertTrue(report.hasUntestedEntries)
+        assertFalse(report.entries.any { it.isMeasured })
+        assertNull(AccelerationCapability.pickBestBackend(report.entries))
+        assertNull(AccelerationCapability.pickBestAutoOnnxBackend(report))
+        assertFalse(report.isLegacySupertonicPlaceholder())
+
+        // Untested entries remain selectable; only genuinely incompatible LiteRT is disabled.
+        assertFalse(AccelerationCapability.isBackendDisabledByProbe(report.entryFor(HolosEngineHolder.EP_CPU)))
+        assertFalse(AccelerationCapability.isBackendDisabledByProbe(report.entryFor(HolosEngineHolder.EP_XNNPACK)))
+        assertFalse(AccelerationCapability.isBackendDisabledByProbe(report.entryFor(HolosEngineHolder.EP_NNAPI)))
+        assertFalse(AccelerationCapability.isBackendDisabledByProbe(report.entryFor(HolosEngineHolder.EP_QNN)))
+        assertTrue(AccelerationCapability.isBackendDisabledByProbe(report.entryFor(HolosEngineHolder.EP_LITERT)))
+
+        // Round-trip simulates relaunch/reload from SharedPreferences.
+        val reloaded = AccelProbeReport.fromJson(report.toJson())
+        assertNotNull(reloaded)
+        val retained = HolosEngineHolder.filterLoadedProbeReport(reloaded, fp)
+        assertNotNull(retained)
+        assertEquals(AccelBackendStatus.UNTESTED, retained!!.entryFor(HolosEngineHolder.EP_XNNPACK)?.status)
+        assertEquals(AccelerationCapability.SUPERTONIC_PROBE_UNTESTED_EN, retained.entryFor(HolosEngineHolder.EP_CPU)?.reasonEn)
+        assertEquals(AccelerationCapability.SUPERTONIC_PROBE_UNTESTED_UK, retained.entryFor(HolosEngineHolder.EP_CPU)?.reasonUk)
+
+        // Auto order is identical before and after Probe, and explicit provider choices stay intact.
+        val beforeOrder = HolosEngineHolder.candidateOrderFor(HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, null))
+        val afterOrder = HolosEngineHolder.candidateOrderFor(HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, retained))
+        assertEquals(listOf(HolosEngineHolder.EP_XNNPACK, HolosEngineHolder.EP_CPU), beforeOrder)
+        assertEquals(beforeOrder, afterOrder)
+        assertEquals(HolosEngineHolder.EP_XNNPACK, HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_XNNPACK, retained))
+        assertEquals(HolosEngineHolder.EP_NNAPI, HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_NNAPI, retained))
+
+        // EN and UK summaries explain the limitation without a fake star, 0.00x, 0 ms, or Auto switch.
+        val summaryEn = AccelerationCapability.formatProbeSummary(retained, english = true)
+        val summaryUk = AccelerationCapability.formatProbeSummary(retained, english = false)
+        for (summary in listOf(summaryEn, summaryUk)) {
+            assertFalse("Unexpected star winner in summary: $summary", summary.contains("★"))
+            assertFalse("Unexpected zero RTF in summary: $summary", summary.contains("0.00×"))
+            assertFalse("Unexpected zero ms in summary: $summary", summary.contains("0 ms"))
+            assertFalse("Unexpected Auto arrow in summary: $summary", summary.contains("Auto →") || summary.contains("Авто →"))
+            assertTrue(summary.contains("Supertonic 3"))
+        }
+        assertTrue(summaryEn.contains("not tested"))
+        assertTrue(summaryUk.contains("не тестувалося"))
+    }
+
+    @Test
+    fun legacySupertonicPlaceholderReportIsIgnoredOnReload() {
+        val fp = "supertonic_3|Pixel|sdk34|th4|lrtfalse|qnnfalse"
+        val legacy = AccelProbeReport(
+            fingerprint = fp,
+            timestampMs = 1734200000000L,
+            socSummary = "Google / Tensor G3 / zuma",
+            recommendedEp = HolosEngineHolder.EP_CPU,
+            recommendedLabel = "CPU (4 th)",
+            entries = listOf(
+                AccelBackendBenchmark(HolosEngineHolder.EP_CPU, "CPU (4 th)", AccelBackendStatus.SUPPORTED, 0L, 0L, 0L, 0.0),
+                AccelBackendBenchmark(
+                    HolosEngineHolder.EP_XNNPACK,
+                    "XNNPACK (NEON SIMD)",
+                    AccelBackendStatus.UNSUPPORTED,
+                    reasonUk = "Потрібна локальна ONNX модель HolosTTS.",
+                    reasonEn = "Requires a local HolosTTS ONNX model.",
+                ),
+                AccelBackendBenchmark(
+                    HolosEngineHolder.EP_NNAPI,
+                    "NNAPI",
+                    AccelBackendStatus.UNSUPPORTED,
+                    reasonUk = "Потрібна локальна ONNX модель HolosTTS.",
+                    reasonEn = "Requires a local HolosTTS ONNX model.",
+                ),
+            ),
+        )
+        val reloaded = AccelProbeReport.fromJson(legacy.toJson())
+        assertNotNull(reloaded)
+        assertTrue(reloaded!!.isLegacySupertonicPlaceholder())
+        assertNull(HolosEngineHolder.filterLoadedProbeReport(reloaded, fp))
+        assertNull(AccelerationCapability.pickBestAutoOnnxBackend(reloaded))
+        assertEquals(
+            listOf(HolosEngineHolder.EP_XNNPACK, HolosEngineHolder.EP_CPU),
+            HolosEngineHolder.candidateOrderFor(HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, reloaded)),
+        )
+
+        // Legacy placeholder where CPU was also UNSUPPORTED (missing pack) is recognized too.
+        val missingPackLegacy = legacy.copy(
+            entries = legacy.entries.map {
+                if (it.epKey == HolosEngineHolder.EP_CPU) it.copy(status = AccelBackendStatus.UNSUPPORTED, reasonEn = "Download a local ONNX model first.")
+                else it
+            },
+        )
+        assertTrue(missingPackLegacy.isLegacySupertonicPlaceholder())
+        assertNull(HolosEngineHolder.filterLoadedProbeReport(missingPackLegacy, fp))
+    }
+
+    @Test
+    fun zeroRtfSupportedEntryNeverBeatsMeasuredOrWinsAuto() {
+        val fp = "holos_int8|TestDevice|sdk34|th4|lrtfalse|qnnfalse"
+        val entries = listOf(
+            AccelBackendBenchmark(HolosEngineHolder.EP_CPU, "CPU (4 th)", AccelBackendStatus.SUPPORTED, 0L, 0L, 0L, 0.0),
+            AccelBackendBenchmark(HolosEngineHolder.EP_XNNPACK, "XNNPACK (NEON SIMD)", AccelBackendStatus.SUPPORTED, 300L, 1200L, 2500L, 0.48),
+        )
+        val report = AccelerationCapability.buildProbeReport(fp, 1734300000000L, "TestSoC", entries)
+        assertEquals(HolosEngineHolder.EP_XNNPACK, report.recommendedEp)
+        assertEquals(HolosEngineHolder.EP_XNNPACK, AccelerationCapability.pickBestAutoOnnxBackend(report)?.epKey)
+        assertEquals(HolosEngineHolder.EP_XNNPACK, HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, report))
+
+        val onlyZero = AccelerationCapability.buildProbeReport(fp, 1734300000000L, "TestSoC", entries.take(1))
+        assertEquals("", onlyZero.recommendedEp)
+        assertNull(AccelerationCapability.pickBestAutoOnnxBackend(onlyZero))
+        assertEquals(HolosEngineHolder.EP_AUTO, HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, onlyZero))
+        assertFalse(AccelerationCapability.formatProbeSummary(onlyZero, english = true).contains("★"))
+    }
+
+    @Test
+    fun retainsMeasuredHolosResultsAndGenuineInitFailures() {
+        val fp = "holos_int8|GM1910|sdk31|th4|lrtfalse|qnnfalse"
+        val measuredReport = AccelerationCapability.buildProbeReport(
+            fingerprint = fp,
+            timestampMs = 1734300000000L,
+            socSummary = "Qualcomm / SM8150 / qcom",
+            entries = listOf(
+                AccelBackendBenchmark(HolosEngineHolder.EP_CPU, "CPU (4 th)", AccelBackendStatus.SUPPORTED, 450L, 1580L, 2548L, 0.62),
+                AccelBackendBenchmark(HolosEngineHolder.EP_XNNPACK, "XNNPACK (NEON SIMD)", AccelBackendStatus.SUPPORTED, 420L, 1120L, 2548L, 0.44),
+                AccelBackendBenchmark(
+                    HolosEngineHolder.EP_NNAPI,
+                    "NNAPI",
+                    AccelBackendStatus.UNSUPPORTED,
+                    initMs = 800L,
+                    reasonUk = "NNAPI не підтримує граф моделі на цьому пристрої — фолбек на CPU.",
+                    reasonEn = "NNAPI cannot execute this model on this device — falling back to CPU.",
+                ),
+            ),
+        )
+        assertFalse(measuredReport.isLegacySupertonicPlaceholder())
+        assertEquals(HolosEngineHolder.EP_XNNPACK, measuredReport.recommendedEp)
+        val reloaded = HolosEngineHolder.filterLoadedProbeReport(AccelProbeReport.fromJson(measuredReport.toJson()), fp)
+        assertNotNull(reloaded)
+        assertEquals(HolosEngineHolder.EP_XNNPACK, HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, reloaded))
+        assertTrue(AccelerationCapability.isBackendDisabledByProbe(reloaded!!.entryFor(HolosEngineHolder.EP_NNAPI)))
+        assertFalse(AccelerationCapability.isBackendDisabledByProbe(reloaded.entryFor(HolosEngineHolder.EP_XNNPACK)))
+        val summaryEn = AccelerationCapability.formatProbeSummary(reloaded, english = true)
+        assertTrue(summaryEn.contains("★ XNNPACK (NEON SIMD)"))
+        assertTrue(summaryEn.contains("1120 ms"))
+        assertTrue(summaryEn.contains("✕ NNAPI"))
+        assertTrue(summaryEn.contains("Auto → XNNPACK (NEON SIMD)"))
+
+        // Genuine all-failed Holos probe is retained as failures, with no fake CPU star.
+        val allFailedFp = "holos_fp32|GM1910|sdk31|th4|lrtfalse|qnnfalse"
+        val allFailed = AccelerationCapability.buildProbeReport(
+            fingerprint = allFailedFp,
+            timestampMs = 1734300000000L,
+            socSummary = "Qualcomm / SM8150 / qcom",
+            entries = listOf(
+                AccelBackendBenchmark(
+                    HolosEngineHolder.EP_CPU,
+                    "CPU (4 th)",
+                    AccelBackendStatus.UNSUPPORTED,
+                    initMs = 310L,
+                    reasonUk = "Не вдалося ініціалізувати ONNX CPU.",
+                    reasonEn = "Failed to initialize ONNX CPU.",
+                ),
+                AccelBackendBenchmark(
+                    HolosEngineHolder.EP_XNNPACK,
+                    "XNNPACK (NEON SIMD)",
+                    AccelBackendStatus.UNSUPPORTED,
+                    initMs = 280L,
+                    reasonUk = "XNNPACK не підтримується для цієї моделі — фолбек на CPU.",
+                    reasonEn = "XNNPACK is unavailable for this model — falling back to CPU.",
+                ),
+            ),
+        )
+        assertFalse(allFailed.isLegacySupertonicPlaceholder())
+        assertEquals("", allFailed.recommendedEp)
+        val retainedFail = HolosEngineHolder.filterLoadedProbeReport(AccelProbeReport.fromJson(allFailed.toJson()), allFailedFp)
+        assertNotNull(retainedFail)
+        assertTrue(AccelerationCapability.isBackendDisabledByProbe(retainedFail!!.entryFor(HolosEngineHolder.EP_CPU)))
+        val failSummary = AccelerationCapability.formatProbeSummary(retainedFail, english = true)
+        assertFalse(failSummary.contains("★"))
+        assertFalse(failSummary.contains("Auto →"))
+        assertTrue(failSummary.contains("✕ CPU (4 th)"))
+        assertTrue(failSummary.contains("No backend could be measured"))
+    }
+
+    @Test
+    fun fromJsonWithMissingRecommendedEpDefaultsToEmpty() {
+        val raw = """{"fingerprint":"holos_int8|X|sdk34|th4|lrtfalse|qnnfalse","timestampMs":1,"socSummary":"Test","entries":[{"epKey":"CPU","detailLabel":"CPU","status":"UNTESTED","initMs":0,"synthMs":0,"audioMs":0,"rtf":0.0,"reasonUk":"","reasonEn":""}]}"""
+        val parsed = AccelProbeReport.fromJson(raw)
+        assertNotNull(parsed)
+        assertEquals("", parsed!!.recommendedEp)
+        assertEquals("", parsed.recommendedLabel)
+        assertEquals(AccelBackendStatus.UNTESTED, parsed.entryFor(HolosEngineHolder.EP_CPU)?.status)
     }
 }

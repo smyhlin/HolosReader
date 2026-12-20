@@ -31,6 +31,7 @@ internal enum class AccelBackendStatus {
     SUPPORTED,
     FALLBACK,
     UNSUPPORTED,
+    UNTESTED,
 }
 
 internal data class AccelBackendBenchmark(
@@ -44,6 +45,9 @@ internal data class AccelBackendBenchmark(
     val reasonUk: String = "",
     val reasonEn: String = "",
 ) {
+    val isMeasured: Boolean
+        get() = (status == AccelBackendStatus.SUPPORTED || status == AccelBackendStatus.FALLBACK) && rtf > 0.0
+
     fun toJsonObject(): JSONObject = JSONObject()
         .put("epKey", epKey)
         .put("detailLabel", detailLabel)
@@ -83,8 +87,26 @@ internal data class AccelProbeReport(
     val recommendedLabel: String,
     val entries: List<AccelBackendBenchmark>,
 ) {
+    val hasUntestedEntries: Boolean
+        get() = entries.any { it.status == AccelBackendStatus.UNTESTED }
+
     fun entryFor(epKey: String): AccelBackendBenchmark? =
         entries.firstOrNull { it.epKey == epKey }
+
+    fun isLegacySupertonicPlaceholder(): Boolean {
+        if (!fingerprint.startsWith("${TtsModelId.SUPERTONIC_3.id}|")) return false
+        if (entries.any { it.isMeasured }) return false
+        return entries.any { e ->
+            (e.epKey == HolosEngineHolder.EP_CPU &&
+                e.status == AccelBackendStatus.SUPPORTED &&
+                e.rtf <= 0.0 &&
+                e.synthMs == 0L &&
+                e.audioMs == 0L) ||
+                (e.status == AccelBackendStatus.UNSUPPORTED &&
+                    (e.reasonEn == "Requires a local HolosTTS ONNX model." ||
+                        e.reasonUk == "Потрібна локальна ONNX модель HolosTTS."))
+        }
+    }
 
     fun toJson(): String = buildString {
         append('{')
@@ -173,8 +195,8 @@ internal data class AccelProbeReport(
                     fingerprint = extractString(header, "fingerprint", ""),
                     timestampMs = extractLong(header, "timestampMs", 0L),
                     socSummary = extractString(header, "socSummary", "unknown"),
-                    recommendedEp = extractString(header, "recommendedEp", HolosEngineHolder.EP_CPU),
-                    recommendedLabel = extractString(header, "recommendedLabel", "CPU"),
+                    recommendedEp = extractString(header, "recommendedEp", ""),
+                    recommendedLabel = extractString(header, "recommendedLabel", ""),
                     entries = entries,
                 )
             }.getOrNull()
@@ -193,6 +215,110 @@ internal data class QnnProbeResult(
 }
 
 internal object AccelerationCapability {
+
+    internal const val SUPERTONIC_PROBE_UNTESTED_UK =
+        "Probe поки не тестує синтез Supertonic 3; цей бекенд залишається доступним."
+    internal const val SUPERTONIC_PROBE_UNTESTED_EN =
+        "Probe cannot benchmark Supertonic 3 synthesis yet; this backend remains selectable."
+
+    internal fun untestedSupertonicEntry(epKey: String, detailLabel: String): AccelBackendBenchmark =
+        AccelBackendBenchmark(
+            epKey = epKey,
+            detailLabel = detailLabel,
+            status = AccelBackendStatus.UNTESTED,
+            reasonUk = SUPERTONIC_PROBE_UNTESTED_UK,
+            reasonEn = SUPERTONIC_PROBE_UNTESTED_EN,
+        )
+
+    internal fun buildProbeReport(
+        fingerprint: String,
+        timestampMs: Long,
+        socSummary: String,
+        entries: List<AccelBackendBenchmark>,
+    ): AccelProbeReport {
+        val winner = pickBestBackend(entries)
+        return AccelProbeReport(
+            fingerprint = fingerprint,
+            timestampMs = timestampMs,
+            socSummary = socSummary,
+            recommendedEp = winner?.epKey.orEmpty(),
+            recommendedLabel = winner?.detailLabel.orEmpty(),
+            entries = entries,
+        )
+    }
+
+    internal fun isBackendDisabledByProbe(entry: AccelBackendBenchmark?): Boolean =
+        entry != null && (entry.status == AccelBackendStatus.FALLBACK || entry.status == AccelBackendStatus.UNSUPPORTED)
+
+    internal fun pickBestAutoOnnxBackend(report: AccelProbeReport?): AccelBackendBenchmark? {
+        if (report == null || report.isLegacySupertonicPlaceholder()) return null
+        return pickBestBackend(report.entries.filter { it.epKey != HolosEngineHolder.EP_LITERT })
+    }
+
+    internal fun formatProbeSummary(report: AccelProbeReport, english: Boolean): String {
+        fun tr(uk: String, en: String) = if (english) en else uk
+        val sortedEntries = report.entries.sortedWith(
+            compareBy<AccelBackendBenchmark>(
+                {
+                    when (it.status) {
+                        AccelBackendStatus.SUPPORTED -> 0
+                        AccelBackendStatus.FALLBACK -> 1
+                        AccelBackendStatus.UNTESTED -> 2
+                        AccelBackendStatus.UNSUPPORTED -> 3
+                    }
+                },
+                { if (it.rtf > 0.0) it.rtf else Double.MAX_VALUE },
+            ),
+        )
+        val lines = sortedEntries.joinToString("\n") { e ->
+            when (e.status) {
+                AccelBackendStatus.SUPPORTED -> {
+                    if (e.rtf > 0.0) {
+                        val rtfStr = String.format(Locale.US, "%.2f×", e.rtf)
+                        val icon = if (report.recommendedEp.isNotBlank() && e.epKey == report.recommendedEp) "★" else "✓"
+                        "$icon ${e.detailLabel} — $rtfStr (${e.synthMs} ms)"
+                    } else {
+                        "○ ${e.detailLabel} — ${tr("не виміряно", "unmeasured")}"
+                    }
+                }
+                AccelBackendStatus.FALLBACK -> {
+                    val rtfStr = String.format(Locale.US, "%.2f×", e.rtf)
+                    "⚠ ${e.detailLabel} — ${tr("фолбек на CPU", "CPU fallback")} ($rtfStr)"
+                }
+                AccelBackendStatus.UNTESTED -> {
+                    "○ ${e.detailLabel} — ${tr("не тестувалося", "not tested")}"
+                }
+                AccelBackendStatus.UNSUPPORTED -> {
+                    "✕ ${e.detailLabel} — ${tr("недоступно", "unavailable")}"
+                }
+            }
+        }
+        return buildString {
+            append(report.socSummary).append("\n\n")
+            append(lines).append("\n\n")
+            when {
+                report.recommendedEp.isNotBlank() -> {
+                    append(tr("Авто → ${report.recommendedLabel}", "Auto → ${report.recommendedLabel}"))
+                }
+                report.hasUntestedEntries -> {
+                    val note = report.entries
+                        .firstOrNull { it.status == AccelBackendStatus.UNTESTED }
+                        ?.let { tr(it.reasonUk, it.reasonEn) }
+                        ?.takeIf { it.isNotBlank() }
+                        ?: tr(SUPERTONIC_PROBE_UNTESTED_UK, SUPERTONIC_PROBE_UNTESTED_EN)
+                    append(note)
+                }
+                else -> {
+                    append(
+                        tr(
+                            "Жоден бекенд не вдалося виміряти; налаштування не змінено.",
+                            "No backend could be measured; settings unchanged.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
 
     internal fun classifySocVendor(
         socManufacturer: String?,

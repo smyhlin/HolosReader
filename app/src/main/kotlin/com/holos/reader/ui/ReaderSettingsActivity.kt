@@ -33,6 +33,7 @@ import com.holos.reader.tts.HolosModelManager
 import com.holos.reader.tts.AccelAvailabilityState
 import com.holos.reader.tts.AccelBackendBenchmark
 import com.holos.reader.tts.AccelBackendStatus
+import com.holos.reader.tts.AccelerationCapability
 import com.holos.reader.tts.LiteRtBundle
 import com.holos.reader.tts.LiteRtRuntime
 import com.holos.reader.tts.QnnRuntime
@@ -1950,27 +1951,31 @@ class ReaderSettingsActivity : Activity() {
             val qnnProbe = QnnRuntime.probe(this)
             val canChooseQnnStatic = QnnRuntime.canSelect(this, activeModelId)
             val qnnBackendsLabel = qnnProbe.availableBackends.joinToString("/") { it.label }.orEmpty().ifEmpty { "DSP/GPU" }
-            val bestOnnxEntry = probedReport?.entries
-                ?.filter { it.epKey != HolosEngineHolder.EP_LITERT && it.status == AccelBackendStatus.SUPPORTED }
-                ?.minByOrNull { it.rtf }
-            val fallbackLabel = bestOnnxEntry?.detailLabel ?: probedReport?.recommendedLabel ?: "CPU"
+            val bestOnnxEntry = AccelerationCapability.pickBestAutoOnnxBackend(probedReport)
+            val hasUntestedEntries = probedReport?.hasUntestedEntries == true
+            val fallbackLabel = bestOnnxEntry?.detailLabel
+                ?: probedReport?.recommendedLabel?.takeIf { it.isNotBlank() }
+                ?: "CPU"
             fun formatRtfBadge(entry: AccelBackendBenchmark?): String =
                 if (entry != null && entry.rtf > 0.0) String.format(Locale.US, " · %.2f×", entry.rtf) else ""
-            val autoSubtitle = if (bestOnnxEntry != null) {
-                tr(
+            val autoSubtitle = when {
+                bestOnnxEntry != null -> tr(
                     "Найшвидший ONNX: ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
                     "Fastest ONNX: ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
                 )
-            } else {
-                tr("Запустіть Probe для тестування", "Run Probe to benchmark")
+                hasUntestedEntries -> tr(
+                    "Без змін — Supertonic 3 ще не тестується Probe",
+                    "Unchanged — Supertonic 3 is not benchmarked yet",
+                )
+                else -> tr("Запустіть Probe для тестування", "Run Probe to benchmark")
             }
-            val autoSummaryLabel = if (bestOnnxEntry != null) {
-                tr(
+            val autoSummaryLabel = when {
+                bestOnnxEntry != null -> tr(
                     "Авто → ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
                     "Auto → ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
                 )
-            } else {
-                tr("Авто (запустіть Probe)", "Auto (run Probe)")
+                hasUntestedEntries -> tr("Авто (не тестувалося)", "Auto (not tested)")
+                else -> tr("Авто (запустіть Probe)", "Auto (run Probe)")
             }
             val accelLabels = mapOf(
                 HolosEngineHolder.EP_LITERT to (probedReport?.entryFor(HolosEngineHolder.EP_LITERT)?.detailLabel?.takeIf { it.isNotBlank() } ?: "LiteRT (CPU + GPU)") + formatRtfBadge(probedReport?.entryFor(HolosEngineHolder.EP_LITERT)),
@@ -2012,7 +2017,7 @@ class ReaderSettingsActivity : Activity() {
                 staticExplanation: String,
             ) {
                 val probed = probedReport?.entryFor(epKey)
-                val isProbedDisabled = probed != null && probed.status != AccelBackendStatus.SUPPORTED
+                val isProbedDisabled = AccelerationCapability.isBackendDisabledByProbe(probed)
                 if (!staticAvailable) {
                     grayedItems += IconMenuItem(
                         iconRes = R.drawable.ic_speed,
@@ -2030,7 +2035,7 @@ class ReaderSettingsActivity : Activity() {
                             )
                         },
                     ) {}
-                } else if (isProbedDisabled) {
+                } else if (probed != null && isProbedDisabled) {
                     val isFallback = probed.status == AccelBackendStatus.FALLBACK
                     val sub = if (isFallback) {
                         tr("Фолбек на CPU${formatRtfBadge(probed)}", "CPU fallback${formatRtfBadge(probed)}")
@@ -2049,10 +2054,17 @@ class ReaderSettingsActivity : Activity() {
                         },
                     ) {}
                 } else {
+                    val itemSubtitle = if (probed?.status == AccelBackendStatus.UNTESTED) {
+                        tr(probed.reasonUk, probed.reasonEn).ifBlank {
+                            tr("Не тестувалося Probe — залишається доступним", "Not tested by Probe — remains selectable")
+                        }
+                    } else {
+                        enabledSubtitle
+                    }
                     enabledItems += IconMenuItem(
                         iconRes = R.drawable.ic_speed,
                         title = title + formatRtfBadge(probed),
-                        subtitle = enabledSubtitle,
+                        subtitle = itemSubtitle,
                         checked = (selectedEp == epKey),
                     ) { pickAccel(epKey) }
                 }
@@ -2115,9 +2127,17 @@ class ReaderSettingsActivity : Activity() {
                 staticExplanation = tr("XNNPACK недоступний для цієї моделі.", "XNNPACK is unavailable for this model."),
             )
 
+            val cpuEntry = probedReport?.entryFor(HolosEngineHolder.EP_CPU)
             enabledItems += IconMenuItem(
                 iconRes = R.drawable.ic_speed,
-                title = tr("CPU (стандартний)", "CPU (Standard)") + formatRtfBadge(probedReport?.entryFor(HolosEngineHolder.EP_CPU)),
+                title = tr("CPU (стандартний)", "CPU (Standard)") + formatRtfBadge(cpuEntry),
+                subtitle = if (cpuEntry?.status == AccelBackendStatus.UNTESTED) {
+                    tr(cpuEntry.reasonUk, cpuEntry.reasonEn).ifBlank {
+                        tr("Не тестувалося Probe — залишається доступним", "Not tested by Probe — remains selectable")
+                    }
+                } else {
+                    null
+                },
                 checked = (selectedEp == HolosEngineHolder.EP_CPU),
             ) { pickAccel(HolosEngineHolder.EP_CPU) }
 
@@ -2139,14 +2159,23 @@ class ReaderSettingsActivity : Activity() {
                 ),
                 actionRow(
                     label = tr("Тест рушіїв (Probe)", "Benchmark engines (Probe)"),
-                    subtitle = if (probedReport != null) {
-                        val win = probedReport.entryFor(probedReport.recommendedEp)
-                        tr(
-                            "Найкращий: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
-                            "Best: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
+                    subtitle = when {
+                        probedReport != null && probedReport.recommendedEp.isNotBlank() -> {
+                            val win = probedReport.entryFor(probedReport.recommendedEp)
+                            tr(
+                                "Найкращий: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
+                                "Best: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
+                            )
+                        }
+                        hasUntestedEntries -> tr(
+                            "Supertonic 3 ще не тестується Probe · без змін",
+                            "Supertonic 3 not benchmarked yet · unchanged",
                         )
-                    } else {
-                        tr(
+                        probedReport != null -> tr(
+                            "Жоден бекенд не пройшов тест",
+                            "No backend passed the benchmark",
+                        )
+                        else -> tr(
                             "Протестувати всі рушії і вибрати найшвидший",
                             "Test all backends and find the fastest",
                         )
@@ -3635,44 +3664,7 @@ class ReaderSettingsActivity : Activity() {
                     ).show()
                     return@runOnUiThread
                 }
-                val sortedEntries = report.entries.sortedWith(
-                    compareBy<AccelBackendBenchmark>(
-                        {
-                            when (it.status) {
-                                AccelBackendStatus.SUPPORTED -> 0
-                                AccelBackendStatus.FALLBACK -> 1
-                                AccelBackendStatus.UNSUPPORTED -> 2
-                            }
-                        },
-                        { if (it.rtf > 0.0) it.rtf else Double.MAX_VALUE },
-                    )
-                )
-                val lines = sortedEntries.joinToString("\n") { e ->
-                    when (e.status) {
-                        AccelBackendStatus.SUPPORTED -> {
-                            val rtfStr = String.format(Locale.US, "%.2f×", e.rtf)
-                            val icon = if (e.epKey == report.recommendedEp) "★" else "✓"
-                            "$icon ${e.detailLabel} — $rtfStr (${e.synthMs} ms)"
-                        }
-                        AccelBackendStatus.FALLBACK -> {
-                            val rtfStr = String.format(Locale.US, "%.2f×", e.rtf)
-                            "⚠ ${e.detailLabel} — ${tr("фолбек на CPU", "CPU fallback")} ($rtfStr)"
-                        }
-                        AccelBackendStatus.UNSUPPORTED -> {
-                            "✕ ${e.detailLabel} — ${tr("недоступно", "unavailable")}"
-                        }
-                    }
-                }
-                val summary = buildString {
-                    append(report.socSummary).append("\n\n")
-                    append(lines).append("\n\n")
-                    append(
-                        tr(
-                            "Авто → ${report.recommendedLabel}",
-                            "Auto → ${report.recommendedLabel}",
-                        ),
-                    )
-                }
+                val summary = AccelerationCapability.formatProbeSummary(report, english = AppStrings.isEnglish(this))
                 val resultDialog = UiTheme.dialogBuilder(this, prefs.theme)
                     .setTitle(tr("Результати Probe", "Probe Results"))
                     .setMessage(summary)
@@ -3686,7 +3678,7 @@ class ReaderSettingsActivity : Activity() {
                         HolosEngineHolder.resetEngine()
                         rebuildFullUi(restoreTabFocus = true)
                     }
-                } else if (report.recommendedEp != HolosEngineHolder.EP_LITERT && prefs.onnxAccelerator != HolosEngineHolder.EP_AUTO) {
+                } else if (report.recommendedEp.isNotBlank() && report.recommendedEp != HolosEngineHolder.EP_LITERT && prefs.onnxAccelerator != HolosEngineHolder.EP_AUTO) {
                     resultDialog.setNeutralButton(tr("Обрати «Авто»", "Use Auto")) { _, _ ->
                         prefs.onnxAccelerator = HolosEngineHolder.EP_AUTO
                         HolosEngineHolder.resetEngine()
