@@ -63,6 +63,7 @@ object EpubStreamingParser {
             var spineAttrs = ""
 
             val refinesById = HashMap<String, MutableMap<String, String>>()
+            val roleRefinesById = HashMap<String, MutableList<String>>()
             val collections = ArrayList<String>()
             val collectionEntries = ArrayList<Pair<String?, String>>()
             var calibreSeries: String? = null
@@ -147,6 +148,9 @@ object EpubStreamingParser {
                     if (prop != null && value != null) {
                         val refines = fastAttr(meta.attrs, "refines")?.trim()?.removePrefix("#")?.takeIf { it.isNotEmpty() }
                         if (refines != null) {
+                            if (prop == "role") {
+                                roleRefinesById.getOrPut(refines) { ArrayList(2) }.add(value)
+                            }
                             val map = refinesById.getOrPut(refines) { HashMap() }
                             map.putIfAbsent(prop, value)
                         } else if (prop == "belongs-to-collection") {
@@ -342,18 +346,28 @@ object EpubStreamingParser {
                 if (idx == mainTitleIdx) null else text
             }
 
-            // Creators & contributors (preserve OPF 2 opf:role and EPUB 3 refines role)
+            // Creators & contributors (preserve OPF 2 opf:role and ordered EPUB 3 refines roles; #662, #678)
+            fun isAuthorRole(role: String?): Boolean =
+                role.equals("aut", ignoreCase = true) || role.equals("author", ignoreCase = true)
+            fun rolesFor(id: String?, roleAttr: String?): List<String> = buildList {
+                if (roleAttr != null) add(roleAttr)
+                if (id != null) {
+                    roleRefinesById[id]?.forEach { raw ->
+                        val trimmed = raw.trim()
+                        if (trimmed.isNotEmpty()) add(trimmed)
+                    }
+                }
+            }
             fun toContributor(entry: Triple<String?, String?, String>): ContributorEntry {
                 val (id, roleAttr, text) = entry
-                val role = roleAttr
-                    ?: id?.let { refinesById[it]?.get("role") }?.trim()?.takeIf { it.isNotEmpty() }
-                return ContributorEntry(name = text, role = role)
+                val primaryRole = rolesFor(id, roleAttr).firstOrNull()
+                return ContributorEntry(name = text, role = primaryRole)
             }
             val creators = creatorEntries.map(::toContributor)
             val contributors = creators + contributorEntries.map(::toContributor)
-            val author = creators.firstOrNull {
-                it.role.equals("aut", ignoreCase = true) || it.role.equals("author", ignoreCase = true)
-            }?.name
+            val author = creatorEntries.firstOrNull { (id, roleAttr, _) ->
+                rolesFor(id, roleAttr).any(::isAuthorRole)
+            }?.third
                 ?: creators.firstOrNull { it.role.isNullOrBlank() }?.name
                 ?: "Невідомий автор"
 
@@ -2411,6 +2425,8 @@ object EpubStreamingParser {
                 if (valEnd < 0) break
                 onAttr(name, attrs.substring(valStart, valEnd))
                 i = valEnd + 1
+            } else {
+                while (i < len && !attrs[i].isWhitespace()) i++
             }
         }
     }
