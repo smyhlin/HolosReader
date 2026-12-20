@@ -170,7 +170,7 @@ object UkrainianMorphology {
      * Supports ambiguous forms (e.g., `коси` -> `коса`, `косити`; `води` -> `вода`, `водити`;
      * `книжок` -> `книжка`; `столом` -> `стіл`; `м'ячем` -> `м'яч`).
      */
-    fun candidateLemmas(rawSurface: String): List<LemmaCandidate> {
+    fun candidateLemmas(rawSurface: String, sourceLang: String = "auto"): List<LemmaCandidate> {
         val norm = normalizeForLookup(rawSurface)
         if (norm.isEmpty()) return emptyList()
 
@@ -194,11 +194,15 @@ object UkrainianMorphology {
             return seen.values.sortedBy { it.priority }
         }
 
+        val lang = sourceLang.trim().lowercase(Locale.ROOT)
         if (norm.length >= 2) {
-            if (hasCyrillic(norm)) {
-                generateUkrainianCandidates(norm, ::add)
-            } else if (hasLatin(norm)) {
-                generateEnglishCandidates(norm, ::add)
+            when {
+                lang == "uk" && hasCyrillic(norm) -> generateUkrainianCandidates(norm, ::add)
+                lang == "en" && hasLatin(norm) -> generateEnglishCandidates(norm, ::add)
+                lang.isEmpty() || lang == "auto" -> {
+                    if (hasCyrillic(norm)) generateUkrainianCandidates(norm, ::add)
+                    else if (hasLatin(norm)) generateEnglishCandidates(norm, ::add)
+                }
             }
         }
 

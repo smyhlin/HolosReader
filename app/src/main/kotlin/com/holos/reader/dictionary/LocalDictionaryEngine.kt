@@ -402,7 +402,7 @@ class LocalDictionaryEngine(
             )
         }
 
-        val candidates = UkrainianMorphology.candidateLemmas(raw)
+        val candidates = UkrainianMorphology.candidateLemmas(raw, resolvedSource)
         val matchedEntries = ArrayList<DictionaryEntry>()
         // R445/R565: Use a structured key that includes translation and trimmed example so distinct
         // translations and distinct usage examples survive deduplication while exact duplicates collapse.
