@@ -15,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -111,7 +112,12 @@ class ReaderSelectionToolbar(context: Context) : LinearLayout(context) {
         row1.addView(iconBtn(R.drawable.ic_book, "Глосарій", "Glossary") { callbacks?.onGlossary() }, btnLp())
         row1.addView(iconBtn(R.drawable.ic_headphones, "Слухати звідси", "Read aloud from here") { callbacks?.onPlayFromHere() }, btnLp())
         row1.addView(iconBtn(R.drawable.ic_more_horiz, "Ще дії", "More actions") { callbacks?.onMore() }, btnLp())
-        addView(row1, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        val row1Scroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(row1, ViewGroup.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        addView(row1Scroll, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
 
         hDivider = View(context)
         addView(hDivider, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, d(1)).apply {
@@ -157,7 +163,12 @@ class ReaderSelectionToolbar(context: Context) : LinearLayout(context) {
                 if (color != AnnotationColor.entries.first()) marginStart = d(4)
             })
         }
-        addView(row2, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        val row2Scroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(row2, ViewGroup.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        addView(row2Scroll, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
     }
 
     fun bind(
@@ -219,15 +230,19 @@ class ReaderSelectionToolbar(context: Context) : LinearLayout(context) {
         val textCol = if (isDarkUi) Color.WHITE else 0xFF111827.toInt()
         val ringCol = if (isDarkUi) Color.WHITE else 0xFF111827.toInt()
         styleButtons.forEach { (st, view) ->
+            val selected = st == activeStyle
+            view.isSelected = selected
             view.configure(
-                selected = st == activeStyle,
+                selected = selected,
                 accentColor = activeColor.solidArgb,
                 textColor = textCol,
                 ringColor = ringCol,
             )
         }
         colorButtons.forEach { (c, dot) ->
-            dot.configure(selected = hasExistingAnnotation && c == activeColor, ringColor = ringCol)
+            val selected = hasExistingAnnotation && c == activeColor
+            dot.isSelected = selected
+            dot.configure(selected = selected, ringColor = ringCol)
         }
     }
 
