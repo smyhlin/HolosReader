@@ -254,6 +254,10 @@ class MediaOverlayPlaybackController internal constructor(
         listener = l
     }
 
+    private val actuallyPlayingFlag = AtomicBoolean(false)
+    /** True only while the underlying media player has actually started and not paused/stopped/released (R806). */
+    val isActuallyPlaying: Boolean get() = actuallyPlayingFlag.get()
+
     override val isPlaying: Boolean get() = playingFlag.get()
     override val isPaused: Boolean get() = pausedFlag.get()
     override val currentSessionGeneration: Long get() = sessionGen.get()
@@ -408,7 +412,7 @@ class MediaOverlayPlaybackController internal constructor(
                 lastReportedAudioPosMs
             }
             try {
-                if (mp?.isPlaying == true) mp.pause()
+                if (mp?.isPlaying == true) { mp.pause(); actuallyPlayingFlag.set(false) }
             } catch (_: Exception) {
             }
             p
@@ -448,6 +452,7 @@ class MediaOverlayPlaybackController internal constructor(
                         bindPlaybackListenersLocked(mp, gen, attempt, idx, clipAudio)
                         applySpeedLocked(mp, currentSpeed)
                         mp.start()
+                actuallyPlayingFlag.set(true)
                         true
                     } catch (e: Exception) {
                         Log.w(TAG, "MediaOverlay resume failed", e)
@@ -700,7 +705,7 @@ class MediaOverlayPlaybackController internal constructor(
                             pendingAsyncLoad = null
                             bindPlaybackListenersLocked(mp, gen, attempt, idx, audioPath)
                             applySpeedLocked(mp, currentSpeed)
-                            if (startPlaying && !pausedFlag.get() && !waitingForFocus.get() && !mp.isPlaying) mp.start()
+                            if (startPlaying && !pausedFlag.get() && !waitingForFocus.get() && !mp.isPlaying) { mp.start(); actuallyPlayingFlag.set(true) }
                             true
                         } catch (_: Exception) {
                             false
@@ -995,9 +1000,9 @@ class MediaOverlayPlaybackController internal constructor(
             mp.seekToMs(clampedSeek)
             applySpeedLocked(mp, currentSpeed)
             if (startPlaying && !pausedFlag.get() && !waitingForFocus.get()) {
-                if (!mp.isPlaying) mp.start()
+                if (!mp.isPlaying) { mp.start(); actuallyPlayingFlag.set(true) }
             } else {
-                if (mp.isPlaying) mp.pause()
+                if (mp.isPlaying) { mp.pause(); actuallyPlayingFlag.set(false) }
             }
             true
         } catch (e: Exception) {
@@ -1035,9 +1040,9 @@ class MediaOverlayPlaybackController internal constructor(
             applySpeedLocked(prepared, currentSpeed)
             val shouldStart = !pausedFlag.get() && !waitingForFocus.get()
             if (shouldStart) {
-                if (!prepared.isPlaying) prepared.start()
+                if (!prepared.isPlaying) { prepared.start(); actuallyPlayingFlag.set(true) }
             } else {
-                if (prepared.isPlaying) prepared.pause()
+                if (prepared.isPlaying) { prepared.pause(); actuallyPlayingFlag.set(false) }
             }
             onResolvedStart(shouldStart)
             true
@@ -1082,13 +1087,17 @@ class MediaOverlayPlaybackController internal constructor(
                 mp.playbackParams = params
                 if (!wasPlaying && keepPaused && mp.isPlaying) {
                     mp.pause()
+                actuallyPlayingFlag.set(false)
+                    actuallyPlayingFlag.set(false)
                 }
             }
             override fun start() {
                 mp.start()
+                actuallyPlayingFlag.set(true)
             }
             override fun pause() {
                 mp.pause()
+                actuallyPlayingFlag.set(false)
             }
             override fun setOnCompletionListener(listener: (() -> Unit)?) {
                 if (listener == null) {
@@ -1136,6 +1145,7 @@ class MediaOverlayPlaybackController internal constructor(
                 mediaPlayer?.release()
             } catch (_: Exception) {
             }
+            actuallyPlayingFlag.set(false)
             mediaPlayer = null
             loadedAudioFilePath = null
         }
