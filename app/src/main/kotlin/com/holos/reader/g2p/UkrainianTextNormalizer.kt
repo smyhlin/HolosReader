@@ -160,6 +160,10 @@ object UkrainianTextNormalizer {
     // HP/MP/XP fractions (120/150)
     private val RE_FRACTION = Regex("""(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])""")
 
+    // Binary dimensions/products (3×4 см, 3x4 см, 2×3=6, 1920×1080, 3×4×5 см).
+    // Lookahead keeps the right operand available for chained dimensions and respects identifier boundaries.
+    private val RE_BINARY_MULT = Regex("""(?<![\p{L}\d])(\d+(?:[.,]\d+)?)\s*[×xX]\s*(?=\d+(?:[.,]\d+)?(?![\p{L}\d]))""")
+
     // Multipliers (×3, x3, 3×, 3x)
     private val RE_MULT_PREFIX = Regex("(?<!\\p{L})[×xX]\\s*(\\d+(?:[.,]\\d+)?)")
     private val RE_MULT_SUFFIX = Regex("(?<!\\d)(\\d+(?:[.,]\\d+)?)\\s*[×xX](?!\\p{L})")
@@ -576,6 +580,9 @@ object UkrainianTextNormalizer {
         text = Regex("\u2212(?=\\d)").replace(text, "-")
 
         // 9. Degrees, percentages, permille
+        // 8b. Binary dimensions/products before counted units and unary multipliers (R754).
+        text = RE_BINARY_MULT.replace(text) { m -> "${m.groupValues[1]} на " }
+
         text = RE_DEG_C.replace(text) { m -> "${speakMeasurement(m.groupValues[1], DEGREE)} Цельсія" }
         text = RE_DEG_F.replace(text) { m -> "${speakMeasurement(m.groupValues[1], DEGREE)} Фаренгейта" }
         text = RE_DEG.replace(text) { m -> speakMeasurement(m.groupValues[1], DEGREE) }
