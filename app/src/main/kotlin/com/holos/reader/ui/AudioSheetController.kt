@@ -293,6 +293,7 @@ class AudioSheetController(
         if (::abBtn.isInitialized) {
             abBtn.text = "A–B"
             abBtn.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
+            abBtn.contentDescription = tr("Повтор A–B", "A–B repeat")
         }
     }
 
@@ -1105,6 +1106,7 @@ class AudioSheetController(
                     abLoopEnd = -1
                     abBtn.text = "A→?"
                     abBtn.setTextColor(p.accentBlue)
+                    abBtn.contentDescription = if (en) "A–B repeat: point A set at block ${abLoopStart + 1}" else "Повтор A–B: точка A на абзаці ${abLoopStart + 1}"
                     Toast.makeText(
                         activity,
                         if (en) "A–B Loop: Point A set (block ${abLoopStart + 1}). Tap again for B."
@@ -1120,6 +1122,7 @@ class AudioSheetController(
                     abLoopEnd = b
                     abBtn.text = "A↔B"
                     abBtn.setTextColor(p.accentBlue)
+                    abBtn.contentDescription = if (en) "A–B repeat active: blocks ${a + 1} to ${b + 1}" else "Повтор A–B активний: абзаци ${a + 1}–${b + 1}"
                     callbacks.onAbLoopChanged(a, b)
                     Toast.makeText(
                         activity,
@@ -1133,6 +1136,7 @@ class AudioSheetController(
                     abLoopEnd = -1
                     abBtn.text = "A–B"
                     abBtn.setTextColor(p.secondaryText)
+                    abBtn.contentDescription = tr("Повтор A–B", "A–B repeat")
                     callbacks.onAbLoopChanged(-1, -1)
                     Toast.makeText(
                         activity,
