@@ -865,7 +865,7 @@ object SyncLocalStore {
                     put("book_id", bookId)
                     put("chapter_idx", chapterIndex)
                     put("block_idx", blockIndex)
-                    put("excerpt", excerpt.take(256))
+                    put("excerpt", PublicationLocatorResolver.safePrefix(excerpt, 256))
                     put("locator_json", locatorJson)
                     put("sync_revision", revision)
                 }
@@ -877,7 +877,7 @@ object SyncLocalStore {
             put("book_id", bookId)
             put("chapter_idx", chapterIndex)
             put("block_idx", blockIndex)
-            put("excerpt", excerpt.take(256))
+            put("excerpt", PublicationLocatorResolver.safePrefix(excerpt, 256))
             put("created_at", createdAtMs)
             put("locator_json", locatorJson)
             put("sync_id", syncId)

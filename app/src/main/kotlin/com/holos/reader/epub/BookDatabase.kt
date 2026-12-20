@@ -1794,7 +1794,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             put("book_id", bookId)
             put("chapter_idx", chapterIndex)
             put("block_idx", blockIndex)
-            put("excerpt", excerpt.take(120))
+            put("excerpt", PublicationLocatorResolver.safePrefix(excerpt, 120))
             put("created_at", System.currentTimeMillis())
             if (locatorJson != null) put("locator_json", locatorJson)
         })
