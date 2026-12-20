@@ -382,7 +382,7 @@ class SaveTransferRegressionTest {
         assertTrue(fixture.requests.filter { it.path == "/v1/capabilities" || it.jobStatus }
             .all { it.readTimeoutMs == 12_000 })
         fixture.assertPlayable(published)
-        fixture.assertPlayable(old)
+        if (!fixture.prepared) assertFalse("R788 retires equivalent older generation", old.exists()) else fixture.assertPlayable(old)
     }
 
     @Test
@@ -438,7 +438,7 @@ class SaveTransferRegressionTest {
             val span = requireNotNull(PlaybackTimingResolver.resolveAtChapterFrame(reopened, timing, 1L))
             assertEquals(7, span.blockId)
             assertEquals(fixture.blocks.single().text, fixture.blocks.single().text.substring(span.wordStart!!, span.wordEnd!!))
-            fixture.assertPlayable(old)
+            if (useOpus) assertFalse("R788 retires equivalent older generation", old.exists()) else fixture.assertPlayable(old)
         }
     }
 
@@ -465,7 +465,7 @@ class SaveTransferRegressionTest {
             assertFalse(OfflineAudioCache.timingSidecarFileFor(published).exists())
             assertEquals(if (fault == "network") 2 else 1, fixture.requests.count { it.path.endsWith("/${TimingCapability.DEFAULT_SIDECAR_NAME}") })
             assertEquals(1, fixture.requests.count { it.path.endsWith("/chapter.wav") })
-            fixture.assertPlayable(old)
+            assertFalse("R788 retires equivalent older generation", old.exists())
         }
 
         withFixture(prepared = false) { fixture ->
