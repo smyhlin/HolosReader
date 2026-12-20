@@ -1875,12 +1875,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         }
                         is PlaybackPacket.BlockEnd -> {
                             blockSpeechFrames[packet.blockIndex] = packet.speechFrames
-                            if (recovering) {
-                                prebuffer.add(packet)
-                            } else {
-                                lastEnqueuedBlock = -1 // allow re-emitting marker on A-B single-block loop
-                                if (!playbackStarted && !flushPrebuffer()) break
-                            }
+                            if (!consumeBufferedBlockEnd(
+                                    packet = packet,
+                                    recovering = recovering,
+                                    playbackStarted = playbackStarted,
+                                    prebuffer = prebuffer,
+                                    flushPrebuffer = { flushPrebuffer() },
+                                    resetLastEnqueuedBlock = { lastEnqueuedBlock = -1 },
+                                )
+                            ) break
                             val underruns = try { track.underrunCount } catch (_: Throwable) { legacyUnderruns }
                             val underrunDelta = (underruns - legacyUnderruns).coerceAtLeast(0)
                             legacyUnderruns = underruns

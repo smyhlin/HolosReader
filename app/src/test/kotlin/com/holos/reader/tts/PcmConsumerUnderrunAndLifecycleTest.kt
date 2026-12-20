@@ -1,6 +1,9 @@
 package com.holos.reader.tts
 
 import android.media.AudioTrack
+import com.holos.reader.epub.BlockType
+import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.remote.ReaderRequestCancellation
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -969,5 +972,318 @@ class PcmConsumerUnderrunAndLifecycleTest {
             onStopped = { if (it) errors.incrementAndGet() },
         )
         assertEquals(0, errors.get())
+    }
+
+    private fun runSingleBlockAbLoopScenario(
+        speechFrames: Int,
+        chunkSizes: List<Int> = listOf(speechFrames),
+        pauseFrames: Int = 6_240,
+        passes: Int = 3,
+        sampleRate: Int = 24_000,
+        prebufferMs: Int = 1_200,
+        includeTrailingBlock: Boolean = false,
+    ): Triple<List<Pair<Int, Long>>, List<Int?>, FloatArray> {
+        val blocks = buildList {
+            add(ReaderBlock(0, BlockType.PARAGRAPH, "Короткий абзац."))
+            if (includeTrailingBlock) {
+                add(ReaderBlock(1, BlockType.PARAGRAPH, "Наступний абзац."))
+            }
+        }
+        val expectedPcm = ArrayList<Float>()
+        val queue = LinkedBlockingQueue<PlaybackPacket>(64)
+        val markers = ArrayList<Pair<Int, Long>>()
+        val activeGen = AtomicLong(1L)
+        val sessionCancel = AtomicBoolean(false)
+        val pauseLock = ReentrantLock()
+        val counters = GenerationCounters()
+        val sink = FakeAudioTrackSink()
+        val consumer = PcmConsumerEngine(
+            sink = sink,
+            sampleRate = sampleRate,
+            prebufferMs = prebufferMs,
+            recoverFromStarvation = true,
+            queue = queue,
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = sessionCancel,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseLock.newCondition(),
+            counters = counters,
+            pollTimeoutMs = 10L,
+            waitForDrainPoll = { sink.advanceHead(sink.totalWritten) },
+            onBlockMarker = { blockIdx, startFrame -> markers.add(blockIdx to startFrame) },
+        )
+
+        var block0Passes = 0
+        val producer = Thread {
+            RemoteLiveBlockRunner.run(
+                generation = 1L,
+                isCurrent = { !sessionCancel.get() && activeGen.get() == 1L },
+                consentStillCurrent = { true },
+                cancel = ReaderRequestCancellation { sessionCancel.get() },
+                blocks = blocks,
+                startIdx = 0,
+                sampleRate = sampleRate,
+                abLoopBounds = { if (block0Passes < passes) 0 to 0 else -1 to -1 },
+                streamBlock = { blockIdx, _, feed, setPauseMs ->
+                    setPauseMs(pauseFrames * 1000 / sampleRate)
+                    if (blockIdx == 0) {
+                        block0Passes++
+                        var offset = 0
+                        for (chunkSize in chunkSizes) {
+                            val chunk = uniquePcm(block0Passes * 100 + offset, chunkSize)
+                            expectedPcm.addAll(chunk.toList())
+                            feed(chunk)
+                            offset += chunkSize
+                        }
+                    } else {
+                        val chunk = uniquePcm(9_000, speechFrames)
+                        expectedPcm.addAll(chunk.toList())
+                        feed(chunk)
+                    }
+                    true
+                },
+                onAudio = { idx, samples -> queue.put(PlaybackPacket.Audio(idx, samples)) },
+                onBlockComplete = { idx, frames, pause ->
+                    expectedPcm.addAll(pause.toList())
+                    queue.put(PlaybackPacket.Audio(idx, pause))
+                    queue.put(PlaybackPacket.BlockEnd(idx, frames))
+                },
+                onChapterEnd = { queue.put(PlaybackPacket.ChapterEnd) },
+            )
+        }
+        producer.start()
+        consumer.runLoop()
+        producer.join(2_000)
+
+        assertEquals(AudioDrainResult.DRAINED, consumer.drainResult)
+        assertEquals(expectedPcm.size.toLong(), consumer.totalFramesWritten)
+        val written = sink.snapshotSamples()
+        assertArrayEquals(expectedPcm.toFloatArray(), written, 0f)
+
+        val track = BlockTimingTrack(
+            blockId = 0,
+            granularity = TimingGranularity.SENTENCE,
+            startFrame = 0L,
+            speechFrames = speechFrames.toLong(),
+            spans = listOf(TimedTextSpan(0, blocks[0].text.length, 0L, speechFrames.toLong())),
+        )
+        val passStride = (speechFrames + pauseFrames).toLong()
+        val resolvedStarts = (0 until passes).map { pass ->
+            val probeFrame = pass * passStride + 2_400L
+            val active = markers.lastOrNull { probeFrame > it.second }
+            if (active == null || active.first != 0) {
+                null
+            } else {
+                PlaybackTimingResolver.resolveAtBlockElapsed(track, 0, probeFrame - active.second).wordStart
+            }
+        }
+        return Triple(markers, resolvedStarts, written)
+    }
+
+    @Test
+    fun singleBlockAbLoopEmitsMarkerPerPassAndRestartsHighlightUnderTarget() {
+        val (markers, resolvedStarts, written) = runSingleBlockAbLoopScenario(
+            speechFrames = 12_000,
+            pauseFrames = 6_240,
+            passes = 3,
+        )
+        assertEquals(54_720, written.size)
+        assertEquals(listOf(0 to 0L, 0 to 18_240L, 0 to 36_480L), markers)
+        assertEquals(listOf<Int?>(0, 0, 0), resolvedStarts)
+    }
+
+    @Test
+    fun singleBlockAbLoopBoundariesAroundStartupTargetEmitThreeMarkers() {
+        for (speechFrames in listOf(22_559, 22_560, 22_561)) {
+            val stride = (speechFrames + 6_240).toLong()
+            val (markers, resolvedStarts, written) = runSingleBlockAbLoopScenario(
+                speechFrames = speechFrames,
+                pauseFrames = 6_240,
+                passes = 3,
+            )
+            assertEquals("speechFrames=$speechFrames total", (stride * 3L).toInt(), written.size)
+            assertEquals(
+                "speechFrames=$speechFrames markers",
+                listOf(0 to 0L, 0 to stride, 0 to stride * 2L),
+                markers,
+            )
+            assertEquals("speechFrames=$speechFrames highlights", listOf<Int?>(0, 0, 0), resolvedStarts)
+        }
+    }
+
+    @Test
+    fun singleBlockAbLoopSplitChunksEmitOneMarkerPerPass() {
+        val (markers, resolvedStarts, written) = runSingleBlockAbLoopScenario(
+            speechFrames = 12_000,
+            chunkSizes = listOf(4_000, 4_000, 4_000),
+            pauseFrames = 6_240,
+            passes = 3,
+        )
+        assertEquals(54_720, written.size)
+        assertEquals(listOf(0 to 0L, 0 to 18_240L, 0 to 36_480L), markers)
+        assertEquals(listOf<Int?>(0, 0, 0), resolvedStarts)
+    }
+
+    @Test
+    fun singleBlockAbLoopClearingAdvancesToNextBlockAndCompletesOnce() {
+        val (markers, resolvedStarts, written) = runSingleBlockAbLoopScenario(
+            speechFrames = 12_000,
+            pauseFrames = 6_240,
+            passes = 2,
+            includeTrailingBlock = true,
+        )
+        assertEquals(54_720, written.size)
+        assertEquals(listOf(0 to 0L, 0 to 18_240L, 1 to 36_480L), markers)
+        assertEquals(listOf<Int?>(0, 0), resolvedStarts)
+    }
+
+    @Test
+    fun singleBlockAbLoopStarvationRecoveryPreservesOrderAndMarkers() {
+        val sampleRate = 24_000
+        val speechFrames = 12_000
+        val pauseFrames = 6_240
+        val stride = (speechFrames + pauseFrames).toLong()
+        val queue = LinkedBlockingQueue<PlaybackPacket>(64)
+        val markers = ArrayList<Pair<Int, Long>>()
+        val bufferingEvents = ArrayList<Boolean>()
+        val expectedPcm = ArrayList<Float>()
+        val activeGen = AtomicLong(1L)
+        val sessionCancel = AtomicBoolean(false)
+        val pauseLock = ReentrantLock()
+        val sink = FakeAudioTrackSink()
+        val enteredRefill = CountDownLatch(1)
+        val consumer = PcmConsumerEngine(
+            sink = sink,
+            sampleRate = sampleRate,
+            prebufferMs = 1_200,
+            recoverFromStarvation = true,
+            queue = queue,
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = sessionCancel,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseLock.newCondition(),
+            counters = GenerationCounters(),
+            pollTimeoutMs = 10L,
+            waitForDrainPoll = { sink.advanceHead(sink.totalWritten) },
+            onBufferingChanged = { _, buffering ->
+                bufferingEvents.add(buffering)
+                if (buffering) enteredRefill.countDown()
+            },
+            onQueueEmptySample = { _, _, _, _ ->
+                // Drain written audio so starvation recovery triggers deterministically once pass 1 finishes.
+                if (sink.totalWritten >= stride) sink.advanceHead(sink.totalWritten)
+            },
+            onBlockMarker = { blockIdx, startFrame -> markers.add(blockIdx to startFrame) },
+        )
+
+        fun appendPass(passNum: Int, splitAt: Int? = null) {
+            if (splitAt != null) {
+                val c1 = uniquePcm(passNum * 100, splitAt)
+                val c2 = uniquePcm(passNum * 100 + splitAt, speechFrames - splitAt)
+                expectedPcm.addAll(c1.toList())
+                expectedPcm.addAll(c2.toList())
+                queue.put(PlaybackPacket.Audio(0, c1))
+                queue.put(PlaybackPacket.Audio(0, c2))
+            } else {
+                val s = uniquePcm(passNum * 100, speechFrames)
+                expectedPcm.addAll(s.toList())
+                queue.put(PlaybackPacket.Audio(0, s))
+            }
+            val p = FloatArray(pauseFrames)
+            expectedPcm.addAll(p.toList())
+            queue.put(PlaybackPacket.Audio(0, p))
+            queue.put(PlaybackPacket.BlockEnd(0, speechFrames.toLong()))
+        }
+
+        // Pass 1 is below the 28,800-frame startup target, so BlockEnd triggers startup flush.
+        appendPass(1)
+        val worker = Thread { consumer.runLoop() }.apply { start() }
+        assertTrue("Expected starvation recovery after pass 1 drained", enteredRefill.await(3, TimeUnit.SECONDS))
+
+        // While recovering, queue pass 2 (< target) + BlockEnd + pass 3 (reaches target) + ChapterEnd.
+        appendPass(2, splitAt = 6_000)
+        appendPass(3)
+        queue.put(PlaybackPacket.ChapterEnd)
+        worker.join(3_000)
+
+        assertEquals(AudioDrainResult.DRAINED, consumer.drainResult)
+        assertEquals(listOf(true, false), bufferingEvents)
+        assertEquals(stride * 3L, consumer.totalFramesWritten)
+        assertArrayEquals(expectedPcm.toFloatArray(), sink.snapshotSamples(), 0f)
+        assertEquals(listOf(0 to 0L, 0 to stride, 0 to stride * 2L), markers)
+    }
+
+    @Test
+    fun singleBlockAbLoopMidBlockStarvationDoesNotAddDuplicateChunkMarker() {
+        val sampleRate = 24_000
+        val speechFrames = 12_000
+        val pauseFrames = 6_240
+        val stride = (speechFrames + pauseFrames).toLong()
+        val queue = LinkedBlockingQueue<PlaybackPacket>(64)
+        val markers = ArrayList<Pair<Int, Long>>()
+        val expectedPcm = ArrayList<Float>()
+        val activeGen = AtomicLong(1L)
+        val sessionCancel = AtomicBoolean(false)
+        val pauseLock = ReentrantLock()
+        val sink = FakeAudioTrackSink()
+        val enteredRefill = CountDownLatch(1)
+        val consumer = PcmConsumerEngine(
+            sink = sink,
+            sampleRate = sampleRate,
+            prebufferMs = 500, // 12,000 frames target so chunk 1 alone starts playback
+            recoverFromStarvation = true,
+            queue = queue,
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = sessionCancel,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseLock.newCondition(),
+            counters = GenerationCounters(),
+            pollTimeoutMs = 10L,
+            waitForDrainPoll = { sink.advanceHead(sink.totalWritten) },
+            onBufferingChanged = { _, buffering -> if (buffering) enteredRefill.countDown() },
+            onQueueEmptySample = { _, _, _, _ ->
+                if (sink.totalWritten >= 12_000L) sink.advanceHead(sink.totalWritten)
+            },
+            onBlockMarker = { blockIdx, startFrame -> markers.add(blockIdx to startFrame) },
+        )
+
+        val pass1Chunk1 = uniquePcm(1, 12_000)
+        expectedPcm.addAll(pass1Chunk1.toList())
+        queue.put(PlaybackPacket.Audio(0, pass1Chunk1))
+
+        val worker = Thread { consumer.runLoop() }.apply { start() }
+        assertTrue("Expected mid-block starvation recovery", enteredRefill.await(3, TimeUnit.SECONDS))
+
+        // Finish pass 1 with another speech chunk and pause while recovering, then start pass 2.
+        val pass1Chunk2 = uniquePcm(200, 4_000)
+        val pass1Pause = FloatArray(pauseFrames)
+        val pass2Speech = uniquePcm(400, speechFrames)
+        val pass2Pause = FloatArray(pauseFrames)
+        expectedPcm.addAll(pass1Chunk2.toList())
+        expectedPcm.addAll(pass1Pause.toList())
+        expectedPcm.addAll(pass2Speech.toList())
+        expectedPcm.addAll(pass2Pause.toList())
+
+        queue.put(PlaybackPacket.Audio(0, pass1Chunk2))
+        queue.put(PlaybackPacket.Audio(0, pass1Pause))
+        queue.put(PlaybackPacket.BlockEnd(0, 16_000L))
+        queue.put(PlaybackPacket.Audio(0, pass2Speech))
+        queue.put(PlaybackPacket.Audio(0, pass2Pause))
+        queue.put(PlaybackPacket.BlockEnd(0, speechFrames.toLong()))
+        queue.put(PlaybackPacket.ChapterEnd)
+        worker.join(3_000)
+
+        val pass1Total = 12_000L + 4_000L + pauseFrames.toLong()
+        assertEquals(AudioDrainResult.DRAINED, consumer.drainResult)
+        assertEquals(pass1Total + stride, consumer.totalFramesWritten)
+        assertArrayEquals(expectedPcm.toFloatArray(), sink.snapshotSamples(), 0f)
+        // Only one marker for pass 1 (at 0) and one for pass 2 (at pass1Total).
+        assertEquals(listOf(0 to 0L, 0 to pass1Total), markers)
     }
 }
