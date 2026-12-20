@@ -22,6 +22,15 @@ object EpubStreamingParser {
     private val RE_COMMENT = Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL)
     private val RE_NUMERIC_ENTITY = Regex("""&#(x?[0-9a-fA-F]+);""")
     private val RE_WS = Regex("""[\s\u00A0]+""")
+    private const val NS_OCF = "urn:oasis:names:tc:opendocument:xmlns:container"
+    private const val NS_OPF = "http://www.idpf.org/2007/opf"
+    private const val NS_DC = "http://purl.org/dc/elements/1.1/"
+    private val LEGACY_OPF_NAMESPACES = setOf(
+        "http://www.idpf.org/opf/2007/opf",
+        "http://www.idpf.org/opf",
+    )
+    private const val NS_XML = "http://www.w3.org/XML/1998/namespace"
+    private const val NS_XMLNS = "http://www.w3.org/2000/xmlns/"
 
     fun parsePackage(epubFile: File): ParsedEpubMeta =
         ZipFile(epubFile).use { zip -> parsePackage(zip, epubFile.nameWithoutExtension) }
@@ -37,134 +46,28 @@ object EpubStreamingParser {
                 ?: throw IllegalArgumentException("Invalid EPUB: missing OPF at $opfPath")
             val opfDir = parentDir(opfPath)
 
-            // Single forward XML-aware pass over OPF for package, metadata bounds, manifest items, and spine itemrefs (#748).
+            // Single forward XML-aware, namespace-scoped pass over OPF for package, metadata, manifest, and spine (#670, #748).
+            val scope = XmlNamespaceScope()
+            val elementStack = ArrayDeque<String>(16)
+            var allowNamespaceLess = true
             var packageAttrs = ""
             var seenPackage = false
-            var metadataDepth = 0
+            var metadataSectionDepth = 0
             var seenMetadata = false
-            var metadataOpenEnd = -1
-            var metadataCloseStart = -1
-            var manifestDepth = 0
+            var manifestSectionDepth = 0
             var seenManifest = false
             var manifestClosed = false
-            var spineDepth = 0
+            var spineSectionDepth = 0
             var seenSpine = false
             var spineClosed = false
             var spineAttrs = ""
 
-            val manifest = HashMap<String, ManifestEntry>(1024)
-            var coverHref: String? = null
-            var navHref: String? = null
-            var ncxHref: String? = null
-            val spineItemRefAttrs = ArrayList<String>(256)
-
-            forEachXmlTagEvent(opfXml, 0, opfXml.length) { isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, tagStart, tagEnd ->
-                when {
-                    tagNameEquals(opfXml, nameStart, nameEnd, "package") -> {
-                        if (!isClosing && !seenPackage) {
-                            seenPackage = true
-                            packageAttrs = opfXml.substring(nameEnd, attrsEnd)
-                        }
-                    }
-                    tagNameEquals(opfXml, nameStart, nameEnd, "metadata") -> {
-                        if (!isClosing) {
-                            if (metadataDepth == 0 && !seenMetadata) {
-                                seenMetadata = true
-                                metadataOpenEnd = tagEnd
-                                if (isSelfClosing) {
-                                    metadataCloseStart = tagEnd
-                                } else {
-                                    metadataDepth = 1
-                                }
-                            } else if (metadataDepth > 0 && !isSelfClosing) {
-                                metadataDepth++
-                            }
-                        } else if (metadataDepth > 0) {
-                            metadataDepth--
-                            if (metadataDepth == 0 && metadataCloseStart < 0) {
-                                metadataCloseStart = tagStart
-                            }
-                        }
-                    }
-                    tagNameEquals(opfXml, nameStart, nameEnd, "manifest") -> {
-                        if (metadataDepth == 0 && spineDepth == 0) {
-                            if (!isClosing) {
-                                if (manifestDepth == 0 && !seenManifest) {
-                                    seenManifest = true
-                                    if (isSelfClosing) {
-                                        manifestClosed = true
-                                    } else {
-                                        manifestDepth = 1
-                                    }
-                                } else if (manifestDepth > 0 && !isSelfClosing) {
-                                    manifestDepth++
-                                }
-                            } else if (manifestDepth > 0) {
-                                manifestDepth--
-                                if (manifestDepth == 0) manifestClosed = true
-                            }
-                        }
-                    }
-                    tagNameEquals(opfXml, nameStart, nameEnd, "spine") -> {
-                        if (metadataDepth == 0) {
-                            if (!isClosing) {
-                                if (spineDepth == 0 && !seenSpine && !spineClosed) {
-                                    seenSpine = true
-                                    spineAttrs = opfXml.substring(nameEnd, attrsEnd)
-                                    if (isSelfClosing) {
-                                        spineClosed = true
-                                    } else {
-                                        spineDepth = 1
-                                    }
-                                } else if (spineDepth > 0 && !isSelfClosing) {
-                                    spineDepth++
-                                }
-                            } else if (spineDepth > 0) {
-                                spineDepth--
-                                if (spineDepth == 0) spineClosed = true
-                            }
-                        }
-                    }
-                    !isClosing && manifestDepth > 0 && spineDepth == 0 && !manifestClosed && tagNameEquals(opfXml, nameStart, nameEnd, "item") -> {
-                        val attrs = opfXml.substring(nameEnd, attrsEnd)
-                        val id = fastAttr(attrs, "id") ?: return@forEachXmlTagEvent
-                        val href = fastAttr(attrs, "href")?.let { splitRawHref(it).first } ?: return@forEachXmlTagEvent
-                        val mt = fastAttr(attrs, "media-type") ?: ""
-                        val props = fastAttr(attrs, "properties") ?: ""
-                        val fallback = fastAttr(attrs, "fallback")?.trim()?.takeIf { it.isNotEmpty() }
-                        val mediaOverlay = fastAttr(attrs, "media-overlay")?.trim()?.takeIf { it.isNotEmpty() }
-                        manifest[id] = ManifestEntry(id, href, mt, fallback, mediaOverlay)
-                        if (props.isNotEmpty()) {
-                            if (coverHref == null && hasToken(props, "cover-image")) coverHref = href
-                            if (navHref == null && hasToken(props, "nav")) navHref = href
-                        }
-                        if (ncxHref == null && (mt.equals("application/x-dtbncx+xml", ignoreCase = true) || href.endsWith(".ncx", ignoreCase = true))) {
-                            ncxHref = href
-                        }
-                    }
-                    !isClosing && spineDepth > 0 && !spineClosed && tagNameEquals(opfXml, nameStart, nameEnd, "itemref") -> {
-                        spineItemRefAttrs.add(opfXml.substring(nameEnd, attrsEnd))
-                    }
-                }
-            }
-
-            val uniqueIdAttr = fastAttr(packageAttrs, "unique-identifier")?.trim()?.takeIf { it.isNotEmpty() }
-
-            val metaSliceStart = if (metadataOpenEnd >= 0) metadataOpenEnd else 0
-            val metaSliceEnd = when {
-                metadataCloseStart >= metaSliceStart -> metadataCloseStart
-                metadataOpenEnd >= 0 -> opfXml.length
-                else -> minOf(opfXml.length, 32768)
-            }
-            val metaChunk = stripXmlCommentsOutsideCdata(opfXml.substring(metaSliceStart, metaSliceEnd))
-
-            // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collection/series metadata (#191),
-            // OPF 2 <meta name="calibre:series" .../>, and EPUB Accessibility 1.1 metadata (#209)
             val refinesById = HashMap<String, MutableMap<String, String>>()
             val collections = ArrayList<String>()
             val collectionEntries = ArrayList<Pair<String?, String>>()
             var calibreSeries: String? = null
             var calibreSeriesIndex: String? = null
+            var epub2CoverId: String? = null
             val accessModes = ArrayList<String>()
             val accessModeSufficient = ArrayList<String>()
             val accessibilityFeatures = ArrayList<String>()
@@ -201,44 +104,204 @@ object EpubStreamingParser {
                     "a11y:certifiedby", "certifiedby" -> addUnique(certifiedBy, rawValue)
                 }
             }
-            scanTagElements(metaChunk, "meta") { attrs, bodyText ->
-                val prop = fastAttr(attrs, "property")?.trim()?.lowercase()
-                val value = bodyText.takeIf { it.isNotEmpty() }
-                if (prop != null && value != null) {
-                    val refines = fastAttr(attrs, "refines")?.trim()?.removePrefix("#")?.takeIf { it.isNotEmpty() }
-                    if (refines != null) {
-                        val map = refinesById.getOrPut(refines) { HashMap() }
-                        map.putIfAbsent(prop, value)
-                    } else if (prop == "belongs-to-collection") {
-                        collections.add(value)
-                        val idAttr = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
-                        collectionEntries.add(idAttr to value)
-                    } else {
-                        recordA11yProperty(prop, value)
-                        recordRenditionProperty(prop, value)
-                    }
-                }
-            }
-            // Also accept EPUB 2 / legacy self-closing <meta name="schema:..." content="..."/>, Calibre series, and <link rel="dcterms:conformsTo" href="..."/>
-            scanTags(metaChunk, 0, metaChunk.length, "meta") { attrs ->
-                val name = fastAttr(attrs, "name")?.trim()?.lowercase() ?: return@scanTags
-                val content = fastAttr(attrs, "content")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() } ?: return@scanTags
+
+            val titleEntries = ArrayList<Pair<String?, String>>(2)
+            val creatorEntries = ArrayList<Triple<String?, String?, String>>(2)
+            val contributorEntries = ArrayList<Triple<String?, String?, String>>(2)
+            var descriptionText: String? = null
+            val languages = ArrayList<String>(2)
+            val identifierEntries = ArrayList<Pair<String?, String>>(2)
+
+            val manifest = HashMap<String, ManifestEntry>(1024)
+            var coverHref: String? = null
+            var navHref: String? = null
+            var ncxHref: String? = null
+            val spineItemRefAttrs = ArrayList<String>(256)
+
+            class PendingMeta(val depth: Int, val attrs: String, val bodyStart: Int)
+            class PendingDc(val kind: String, val depth: Int, val id: String?, val roleAttr: String?, val bodyStart: Int)
+            var pendingMeta: PendingMeta? = null
+            var pendingDc: PendingDc? = null
+
+            fun handleMetaOpenAttrs(attrs: String) {
+                val name = fastAttr(attrs, "name")?.trim()?.lowercase() ?: return
+                val content = fastAttr(attrs, "content")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() } ?: return
                 if (name == "calibre:series" && calibreSeries == null) {
                     calibreSeries = content
                 } else if (name == "calibre:series_index" && calibreSeriesIndex == null) {
                     calibreSeriesIndex = content
+                } else if (name == "cover") {
+                    if (epub2CoverId == null) epub2CoverId = content
                 } else {
                     recordA11yProperty(name, content)
                     recordRenditionProperty(name, content)
                 }
             }
-            scanTags(metaChunk, 0, metaChunk.length, "link") { attrs ->
-                val rel = fastAttr(attrs, "rel")?.trim()?.lowercase() ?: return@scanTags
-                val href = fastAttr(attrs, "href")?.trim()?.takeIf { it.isNotEmpty() } ?: return@scanTags
-                if (hasToken(rel, "dcterms:conformsto") || hasToken(rel, "conformsto")) {
-                    addUnique(conformsTo, href)
+
+            fun finalizePendingDepth(poppedDepth: Int, tagStart: Int) {
+                val meta = pendingMeta
+                if (meta != null && meta.depth == poppedDepth) {
+                    pendingMeta = null
+                    val prop = fastAttr(meta.attrs, "property")?.trim()?.lowercase()
+                    val value = extractXmlTextContent(opfXml.substring(meta.bodyStart, tagStart)).takeIf { it.isNotEmpty() }
+                    if (prop != null && value != null) {
+                        val refines = fastAttr(meta.attrs, "refines")?.trim()?.removePrefix("#")?.takeIf { it.isNotEmpty() }
+                        if (refines != null) {
+                            val map = refinesById.getOrPut(refines) { HashMap() }
+                            map.putIfAbsent(prop, value)
+                        } else if (prop == "belongs-to-collection") {
+                            collections.add(value)
+                            val idAttr = fastAttr(meta.attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
+                            collectionEntries.add(idAttr to value)
+                        } else {
+                            recordA11yProperty(prop, value)
+                            recordRenditionProperty(prop, value)
+                        }
+                    }
+                }
+                val dc = pendingDc
+                if (dc != null && dc.depth == poppedDepth) {
+                    pendingDc = null
+                    val text = extractXmlTextContent(opfXml.substring(dc.bodyStart, tagStart))
+                    if (text.isNotEmpty()) {
+                        when (dc.kind) {
+                            "title" -> titleEntries.add(dc.id to text)
+                            "creator" -> creatorEntries.add(Triple(dc.id, dc.roleAttr, text))
+                            "contributor" -> contributorEntries.add(Triple(dc.id, dc.roleAttr, text))
+                            "description" -> if (descriptionText == null) descriptionText = text
+                            "language" -> {
+                                val trimmed = text.trim()
+                                if (trimmed.isNotEmpty()) languages.add(trimmed)
+                            }
+                            "identifier" -> identifierEntries.add(dc.id to text)
+                        }
+                    }
+                }
+                if (metadataSectionDepth == poppedDepth) metadataSectionDepth = 0
+                if (manifestSectionDepth == poppedDepth) {
+                    manifestSectionDepth = 0
+                    manifestClosed = true
+                }
+                if (spineSectionDepth == poppedDepth) {
+                    spineSectionDepth = 0
+                    spineClosed = true
                 }
             }
+
+            forEachXmlTagEvent(opfXml, 0, opfXml.length) { isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, tagStart, tagEnd ->
+                val rawName = opfXml.substring(nameStart, nameEnd)
+                if (isClosing) {
+                    val idx = elementStack.lastIndexOf(rawName)
+                    if (idx >= 0) {
+                        while (elementStack.size > idx) {
+                            val poppedDepth = elementStack.size
+                            finalizePendingDepth(poppedDepth, tagStart)
+                            elementStack.removeLast()
+                            scope.popElement()
+                        }
+                    }
+                    return@forEachXmlTagEvent
+                }
+
+                val rawAttrs = if (attrsEnd > nameEnd) opfXml.substring(nameEnd, attrsEnd) else ""
+                scope.pushElement(rawAttrs)
+                elementStack.addLast(rawName)
+                val currentDepth = elementStack.size
+                val (uri, local, prefix) = scope.resolveElement(rawName)
+
+                if (!seenPackage) {
+                    val rootAllowNsLess = !scope.hasAnyDeclaration
+                    if (isOpfElement(uri, prefix, local, "package", rootAllowNsLess)) {
+                        seenPackage = true
+                        allowNamespaceLess = rootAllowNsLess
+                        packageAttrs = rawAttrs
+                    }
+                } else if (metadataSectionDepth > 0) {
+                    when {
+                        isOpfElement(uri, prefix, local, "meta", allowNamespaceLess) -> {
+                            handleMetaOpenAttrs(rawAttrs)
+                            if (!isSelfClosing && pendingMeta == null && fastAttr(rawAttrs, "property") != null) {
+                                pendingMeta = PendingMeta(currentDepth, rawAttrs, tagEnd)
+                            }
+                        }
+                        isOpfElement(uri, prefix, local, "link", allowNamespaceLess) -> {
+                            val rel = fastAttr(rawAttrs, "rel")?.trim()?.lowercase()
+                            val href = fastAttr(rawAttrs, "href")?.trim()?.takeIf { it.isNotEmpty() }
+                            if (rel != null && href != null && (hasToken(rel, "dcterms:conformsto") || hasToken(rel, "conformsto"))) {
+                                addUnique(conformsTo, href)
+                            }
+                        }
+                        pendingDc == null && !isSelfClosing -> {
+                            val dcKind = when {
+                                isDcElement(uri, prefix, local, "title", allowNamespaceLess) -> "title"
+                                isDcElement(uri, prefix, local, "creator", allowNamespaceLess) -> "creator"
+                                isDcElement(uri, prefix, local, "contributor", allowNamespaceLess) -> "contributor"
+                                isDcElement(uri, prefix, local, "description", allowNamespaceLess) -> "description"
+                                isDcElement(uri, prefix, local, "language", allowNamespaceLess) -> "language"
+                                isDcElement(uri, prefix, local, "identifier", allowNamespaceLess) -> "identifier"
+                                else -> null
+                            }
+                            if (dcKind != null) {
+                                val id = fastAttr(rawAttrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
+                                val roleAttr = if (dcKind == "creator" || dcKind == "contributor") {
+                                    resolveOpfRoleAttr(rawAttrs, scope, allowNamespaceLess)
+                                } else {
+                                    null
+                                }
+                                pendingDc = PendingDc(dcKind, currentDepth, id, roleAttr, tagEnd)
+                            }
+                        }
+                    }
+                } else if (manifestSectionDepth > 0 && spineSectionDepth == 0 && !manifestClosed &&
+                    isOpfElement(uri, prefix, local, "item", allowNamespaceLess)
+                ) {
+                    val id = fastAttr(rawAttrs, "id")
+                    val href = fastAttr(rawAttrs, "href")?.let { splitRawHref(it).first }
+                    if (id != null && href != null) {
+                        val mt = fastAttr(rawAttrs, "media-type") ?: ""
+                        val props = fastAttr(rawAttrs, "properties") ?: ""
+                        val fallback = fastAttr(rawAttrs, "fallback")?.trim()?.takeIf { it.isNotEmpty() }
+                        val mediaOverlay = fastAttr(rawAttrs, "media-overlay")?.trim()?.takeIf { it.isNotEmpty() }
+                        manifest[id] = ManifestEntry(id, href, mt, fallback, mediaOverlay)
+                        if (props.isNotEmpty()) {
+                            if (coverHref == null && hasToken(props, "cover-image")) coverHref = href
+                            if (navHref == null && hasToken(props, "nav")) navHref = href
+                        }
+                        if (ncxHref == null && (mt.equals("application/x-dtbncx+xml", ignoreCase = true) || href.endsWith(".ncx", ignoreCase = true))) {
+                            ncxHref = href
+                        }
+                    }
+                } else if (spineSectionDepth > 0 && !spineClosed &&
+                    isOpfElement(uri, prefix, local, "itemref", allowNamespaceLess)
+                ) {
+                    spineItemRefAttrs.add(rawAttrs)
+                } else {
+                    when {
+                        !seenMetadata && isOpfElement(uri, prefix, local, "metadata", allowNamespaceLess) -> {
+                            seenMetadata = true
+                            if (!isSelfClosing) metadataSectionDepth = currentDepth
+                        }
+                        !seenManifest && !manifestClosed && spineSectionDepth == 0 &&
+                            isOpfElement(uri, prefix, local, "manifest", allowNamespaceLess) -> {
+                            seenManifest = true
+                            if (isSelfClosing) manifestClosed = true else manifestSectionDepth = currentDepth
+                        }
+                        !seenSpine && !spineClosed &&
+                            isOpfElement(uri, prefix, local, "spine", allowNamespaceLess) -> {
+                            seenSpine = true
+                            spineAttrs = rawAttrs
+                            if (isSelfClosing) spineClosed = true else spineSectionDepth = currentDepth
+                        }
+                    }
+                }
+
+                if (isSelfClosing) {
+                    elementStack.removeLast()
+                    scope.popElement()
+                }
+            }
+
+            val uniqueIdAttr = fastAttr(packageAttrs, "unique-identifier")?.trim()?.takeIf { it.isNotEmpty() }
             val preferredSeriesEntry = collectionEntries.firstOrNull { (idAttr, _) ->
                 idAttr != null && refinesById[idAttr]?.get("collection-type").equals("series", ignoreCase = true)
             } ?: collectionEntries.firstOrNull { (idAttr, _) ->
@@ -271,9 +334,6 @@ object EpubStreamingParser {
             )
 
             // Titles (prefer EPUB 3 title-type="main", preserve alternate titles)
-            val titleEntries = extractAllTaggedValues(metaChunk, "dc:title").ifEmpty {
-                extractAllTaggedValues(metaChunk, "title")
-            }
             val mainTitleIdx = titleEntries.indexOfFirst { (id, _) ->
                 id != null && refinesById[id]?.get("title-type").equals("main", ignoreCase = true)
             }.let { if (it >= 0) it else 0 }
@@ -283,16 +343,9 @@ object EpubStreamingParser {
             }
 
             // Creators & contributors (preserve OPF 2 opf:role and EPUB 3 refines role)
-            val creatorEntries = extractAllTaggedEntries(metaChunk, "dc:creator").ifEmpty {
-                extractAllTaggedEntries(metaChunk, "creator")
-            }
-            val contributorEntries = extractAllTaggedEntries(metaChunk, "dc:contributor").ifEmpty {
-                extractAllTaggedEntries(metaChunk, "contributor")
-            }
-            fun toContributor(entry: Triple<String?, String, String>): ContributorEntry {
-                val (id, attrs, text) = entry
-                val role = fastAttr(attrs, "opf:role")?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: fastAttr(attrs, "role")?.trim()?.takeIf { it.isNotEmpty() }
+            fun toContributor(entry: Triple<String?, String?, String>): ContributorEntry {
+                val (id, roleAttr, text) = entry
+                val role = roleAttr
                     ?: id?.let { refinesById[it]?.get("role") }?.trim()?.takeIf { it.isNotEmpty() }
                 return ContributorEntry(name = text, role = role)
             }
@@ -304,31 +357,16 @@ object EpubStreamingParser {
                 ?: creators.firstOrNull { it.role.isNullOrBlank() }?.name
                 ?: "Невідомий автор"
 
-            val description = extractTagText(metaChunk, "dc:description")
-                ?: extractTagText(metaChunk, "description")
-                ?: ""
-
-            val languages = (extractAllTaggedValues(metaChunk, "dc:language").ifEmpty {
-                extractAllTaggedValues(metaChunk, "language")
-            }).map { it.second.trim() }.filter { it.isNotEmpty() }
+            val description = descriptionText ?: ""
             val language = languages.firstOrNull() ?: "uk"
-
-            val identifierEntries = extractAllTaggedValues(metaChunk, "dc:identifier").ifEmpty {
-                extractAllTaggedValues(metaChunk, "identifier")
-            }
             val identifiers = identifierEntries.map { it.second }
             val uniqueIdentifier = uniqueIdAttr?.let { targetId ->
                 identifierEntries.firstOrNull { it.first == targetId }?.second
             } ?: identifiers.firstOrNull()
 
             // EPUB 2 <meta name="cover" content="id"/> fallback
-            if (coverHref == null) {
-                scanTags(metaChunk, 0, metaChunk.length, "meta") { attrs ->
-                    if (fastAttr(attrs, "name").equals("cover", ignoreCase = true)) {
-                        val cid = fastAttr(attrs, "content")
-                        if (cid != null) coverHref = manifest[cid]?.href
-                    }
-                }
+            if (coverHref == null && epub2CoverId != null) {
+                coverHref = manifest[epub2CoverId]?.href
             }
             val coverPath = coverHref?.let { resolvePath(opfDir, it) }
 
@@ -2183,22 +2221,73 @@ object EpubStreamingParser {
         zip.getEntry(path) != null || zip.entries().asSequence().any { it.name.equals(path, ignoreCase = true) }
 
     /**
-     * Parses `<rootfile>` entries from `META-INF/container.xml` (ignoring XML comments),
-     * selecting the first existing OPF package rendition (`application/oebps-package+xml`)
-     * while returning all declared rootfile paths for multi-rendition diagnostics (#184).
+     * Parses `<rootfile>` entries from `META-INF/container.xml` using scoped XML namespaces
+     * (ignoring XML comments, CDATA, PIs, and declarations), selecting the first existing OPF
+     * package rendition (`application/oebps-package+xml`) while returning all declared rootfile
+     * paths for multi-rendition diagnostics (#184, #670).
      */
     private fun resolveContainerRootfiles(zip: ZipFile, containerXml: String): Pair<String, List<String>>? {
-        val cleaned = RE_COMMENT.replace(containerXml, "")
+        val scope = XmlNamespaceScope()
+        val elementStack = ArrayDeque<String>(8)
+        var allowNamespaceLess = true
+        var containerDepth = 0
+        var rootfilesDepth = 0
         val allPaths = ArrayList<String>(4)
         val opfTyped = ArrayList<String>(4)
-        scanTags(cleaned, 0, cleaned.length, "rootfile") { attrs ->
-            val rawPath = fastAttr(attrs, "full-path") ?: return@scanTags
-            val normalized = resolvePath("", splitRawHref(rawPath).first)
-            if (normalized.isEmpty()) return@scanTags
-            allPaths.add(normalized)
-            val mt = fastAttr(attrs, "media-type")?.trim()
-            if (mt.isNullOrEmpty() || mt.equals("application/oebps-package+xml", ignoreCase = true)) {
-                opfTyped.add(normalized)
+
+        forEachXmlTagEvent(containerXml, 0, containerXml.length) { isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, _, _ ->
+            val rawName = containerXml.substring(nameStart, nameEnd)
+            if (isClosing) {
+                val idx = elementStack.lastIndexOf(rawName)
+                if (idx >= 0) {
+                    while (elementStack.size > idx) {
+                        val poppedDepth = elementStack.size
+                        if (rootfilesDepth == poppedDepth) rootfilesDepth = 0
+                        if (containerDepth == poppedDepth) containerDepth = 0
+                        elementStack.removeLast()
+                        scope.popElement()
+                    }
+                }
+                return@forEachXmlTagEvent
+            }
+
+            val rawAttrs = if (attrsEnd > nameEnd) containerXml.substring(nameEnd, attrsEnd) else ""
+            scope.pushElement(rawAttrs)
+            elementStack.addLast(rawName)
+            val currentDepth = elementStack.size
+            val (uri, local, prefix) = scope.resolveElement(rawName)
+
+            when {
+                containerDepth == 0 -> {
+                    val rootAllowNsLess = !scope.hasAnyDeclaration
+                    if (!isSelfClosing && isOcfElement(uri, prefix, local, "container", rootAllowNsLess)) {
+                        allowNamespaceLess = rootAllowNsLess
+                        containerDepth = currentDepth
+                    }
+                }
+                rootfilesDepth == 0 -> {
+                    if (!isSelfClosing && isOcfElement(uri, prefix, local, "rootfiles", allowNamespaceLess)) {
+                        rootfilesDepth = currentDepth
+                    }
+                }
+                isOcfElement(uri, prefix, local, "rootfile", allowNamespaceLess) -> {
+                    val rawPath = fastAttr(rawAttrs, "full-path")
+                    if (rawPath != null) {
+                        val normalized = resolvePath("", splitRawHref(rawPath).first)
+                        if (normalized.isNotEmpty()) {
+                            allPaths.add(normalized)
+                            val mt = fastAttr(rawAttrs, "media-type")?.trim()
+                            if (mt.isNullOrEmpty() || mt.equals("application/oebps-package+xml", ignoreCase = true)) {
+                                opfTyped.add(normalized)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isSelfClosing) {
+                elementStack.removeLast()
+                scope.popElement()
             }
         }
         if (allPaths.isEmpty()) return null
@@ -2207,6 +2296,147 @@ object EpubStreamingParser {
             ?: allPaths.firstOrNull { hasZipEntry(zip, it) }
             ?: allPaths.first()
         return selected to allPaths
+    }
+
+    private class XmlNamespaceScope {
+        private var defaultNs: String = ""
+        private val bindings = HashMap<String, String>()
+        private val undoStack = ArrayDeque<List<UndoEntry>>()
+        var hasAnyDeclaration: Boolean = false
+            private set
+
+        private class UndoEntry(val isDefault: Boolean, val prefix: String, val previousUri: String?)
+
+        fun pushElement(attrs: String) {
+            var undo: ArrayList<UndoEntry>? = null
+            if (attrs.contains("xmlns", ignoreCase = true)) {
+                forEachAttr(attrs) { name, value ->
+                    when {
+                        name == "xmlns" -> {
+                            hasAnyDeclaration = true
+                            val list = undo ?: ArrayList<UndoEntry>(2).also { undo = it }
+                            list.add(UndoEntry(true, "", defaultNs))
+                            defaultNs = decodeEntities(value).trim()
+                        }
+                        name.startsWith("xmlns:") && name.length > 6 -> {
+                            hasAnyDeclaration = true
+                            val prefix = name.substring(6)
+                            val list = undo ?: ArrayList<UndoEntry>(2).also { undo = it }
+                            list.add(UndoEntry(false, prefix, bindings[prefix]))
+                            val uri = decodeEntities(value).trim()
+                            if (uri.isEmpty()) bindings.remove(prefix) else bindings[prefix] = uri
+                        }
+                    }
+                }
+            }
+            undoStack.addLast(undo ?: emptyList())
+        }
+
+        fun popElement() {
+            val entries = undoStack.removeLastOrNull() ?: return
+            for (i in entries.lastIndex downTo 0) {
+                val e = entries[i]
+                if (e.isDefault) {
+                    defaultNs = e.previousUri.orEmpty()
+                } else if (e.previousUri == null) {
+                    bindings.remove(e.prefix)
+                } else {
+                    bindings[e.prefix] = e.previousUri
+                }
+            }
+        }
+
+        fun resolvePrefix(prefix: String): String? = when (prefix) {
+            "xml" -> NS_XML
+            "xmlns" -> NS_XMLNS
+            else -> bindings[prefix]
+        }
+
+        fun resolveElement(rawName: String): Triple<String?, String, String?> {
+            val colon = rawName.indexOf(':')
+            if (colon < 0) {
+                return Triple(defaultNs.takeIf { it.isNotEmpty() }, rawName, null)
+            }
+            val prefix = rawName.substring(0, colon)
+            val local = rawName.substring(colon + 1)
+            return Triple(resolvePrefix(prefix), local, prefix)
+        }
+    }
+
+    private fun isOcfElement(uri: String?, prefix: String?, local: String, expected: String, allowNamespaceLess: Boolean): Boolean =
+        when {
+            uri == NS_OCF -> local == expected
+            allowNamespaceLess && prefix == null && uri == null -> local.equals(expected, ignoreCase = true)
+            else -> false
+        }
+
+    private fun isOpfElement(uri: String?, prefix: String?, local: String, expected: String, allowNamespaceLess: Boolean): Boolean =
+        when {
+            uri == NS_OPF -> local == expected
+            prefix == null && uri != null && uri in LEGACY_OPF_NAMESPACES -> local == expected
+            allowNamespaceLess && prefix == null && uri == null -> local.equals(expected, ignoreCase = true)
+            else -> false
+        }
+
+    private fun isDcElement(uri: String?, prefix: String?, local: String, expected: String, allowNamespaceLess: Boolean): Boolean =
+        when {
+            uri == NS_DC -> local == expected
+            allowNamespaceLess && uri == null && (prefix == null || prefix == "dc") -> local.equals(expected, ignoreCase = true)
+            else -> false
+        }
+
+    private inline fun forEachAttr(attrs: String, onAttr: (name: String, value: String) -> Unit) {
+        var i = 0
+        val len = attrs.length
+        while (i < len) {
+            while (i < len && attrs[i].isWhitespace()) i++
+            if (i >= len) break
+            val nameStart = i
+            while (i < len && !attrs[i].isWhitespace() && attrs[i] != '=') i++
+            if (i == nameStart) {
+                i++
+                continue
+            }
+            val name = attrs.substring(nameStart, i)
+            while (i < len && attrs[i].isWhitespace()) i++
+            if (i >= len || attrs[i] != '=') continue
+            i++
+            while (i < len && attrs[i].isWhitespace()) i++
+            if (i >= len) break
+            val quote = attrs[i]
+            if (quote == '"' || quote == '\'') {
+                i++
+                val valStart = i
+                val valEnd = attrs.indexOf(quote, valStart)
+                if (valEnd < 0) break
+                onAttr(name, attrs.substring(valStart, valEnd))
+                i = valEnd + 1
+            }
+        }
+    }
+
+    private fun resolveOpfRoleAttr(attrs: String, scope: XmlNamespaceScope, allowNamespaceLess: Boolean): String? {
+        var nsRole: String? = null
+        var plainRole: String? = null
+        forEachAttr(attrs) { name, value ->
+            val trimmed = value.trim().takeIf { it.isNotEmpty() } ?: return@forEachAttr
+            val colon = name.indexOf(':')
+            if (colon < 0) {
+                if (plainRole == null && name.equals("role", ignoreCase = allowNamespaceLess)) {
+                    plainRole = trimmed
+                }
+            } else {
+                val prefix = name.substring(0, colon)
+                val local = name.substring(colon + 1)
+                if (local == "role") {
+                    val uri = scope.resolvePrefix(prefix)
+                    if (nsRole == null && (uri == NS_OPF || (allowNamespaceLess && uri == null && prefix == "opf"))) {
+                        nsRole = trimmed
+                    }
+                }
+            }
+        }
+        return nsRole ?: plainRole
     }
 
     private fun isSupportedSpineMediaType(mediaType: String, href: String): Boolean {
