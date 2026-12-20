@@ -1914,6 +1914,10 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                 getBookFile(rec).delete()
                 getCoverFile(rec)?.delete()
                 offlineDir.listFiles { f -> f.name.startsWith("${rec.id}_") }?.forEach { it.delete() }
+                com.holos.reader.tts.MediaOverlayPlaybackController.clearBookCache(appCtx, rec.id)
+            }
+            for (id in bookIds) {
+                com.holos.reader.tts.MediaOverlayPlaybackController.clearBookCache(appCtx, id)
             }
         }
         if (bookIds.isNotEmpty() && appCtx.getDatabasePath("reader_feeds.db").exists()) {

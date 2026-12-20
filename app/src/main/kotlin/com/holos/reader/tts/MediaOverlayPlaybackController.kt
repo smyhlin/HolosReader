@@ -1299,6 +1299,25 @@ class MediaOverlayPlaybackController internal constructor(
     }
 
     companion object {
+        fun clearBookCache(context: Context, bookId: String) {
+            if (bookId.isBlank()) return
+            val safeId = bookId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val cacheDir = File(context.cacheDir, "media_overlay_audio/$safeId")
+            runCatching { if (cacheDir.exists()) cacheDir.deleteRecursively() }
+            runCatching {
+                val prefs = context.applicationContext.getSharedPreferences("holos_media_overlay_resume", Context.MODE_PRIVATE)
+                val editor = prefs.edit()
+                var changed = false
+                for (key in prefs.all.keys) {
+                    if (key == bookId || key.startsWith("${bookId}_") || key.startsWith("$bookId:")) {
+                        editor.remove(key)
+                        changed = true
+                    }
+                }
+                if (changed) editor.apply()
+            }
+        }
+
         private const val TAG = "MediaOverlayPlayer"
         private const val POLL_INTERVAL_MS = 30L
         private const val CLIP_END_TOLERANCE_MS = 25L
