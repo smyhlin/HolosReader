@@ -1676,11 +1676,12 @@ class AudioSheetController(
                 if (callbacks.isPinnedOfflinePlayback()) {
                     syncSpeedControlsForPlaybackMode()
                 } else {
-                    prefs.speechSpeed = spd
+                    val unchanged = kotlin.math.abs(prefs.speechSpeed - spd) < 0.0005f
+                    if (!unchanged) prefs.speechSpeed = spd
                     speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                     speedValTv.text = String.format(Locale.US, "%.2f×", spd).replace(".00×", ".0×")
                     styleSpeedPresets(UiTheme.readerPalette(prefs))
-                    callbacks.onSpeedChanged(spd)
+                    if (!unchanged) callbacks.onSpeedChanged(spd)
                 }
             }
         }
@@ -1703,12 +1704,13 @@ class AudioSheetController(
                         syncSpeedControlsForPlaybackMode()
                         return@setOnClickListener
                     }
-                    prefs.speechSpeed = spd
+                    val unchanged = kotlin.math.abs(prefs.speechSpeed - spd) < 0.0005f
+                    if (!unchanged) prefs.speechSpeed = spd
                     speedRuler.setSpeed(spd)
                     speedBigValTv.text = String.format(Locale.US, "%.2f×", spd)
                     speedValTv.text = String.format(Locale.US, "%.1f×", spd)
                     styleSpeedPresets(UiTheme.readerPalette(prefs))
-                    callbacks.onSpeedChanged(spd)
+                    if (!unchanged) callbacks.onSpeedChanged(spd)
                 }
             }
             speedPresetBtns.add(spd to btn)
@@ -1972,6 +1974,14 @@ class AudioSheetController(
                 "Turn off FlashSR in narration settings to select this voice."))
             return
         }
+        if (plan != null && server.remoteVoicePlan(endpoint) == plan) {
+            if (plan.isSingle) {
+                stopPreview()
+                voicePage.visibility = View.GONE
+                playerPageScroll.visibility = View.VISIBLE
+            }
+            return
+        }
         if (plan == null || !server.chooseRemoteVoicePlan(endpoint, plan)) {
             voiceChoiceError(tr("Виберіть сумісні голоси або перевірте сервер у налаштуваннях.",
                 "Choose compatible voices or check the server in Settings."))
@@ -2093,6 +2103,9 @@ class AudioSheetController(
             privateVoices.takeIf { voiceFilter == "ALL" }.orEmpty() +
                 HolosVoiceCatalog.sortAndFilter(byName.keys.toList(), voiceFilter).mapNotNull(byName::get)
         }
+        if (previewingVoice != null && previewingVoice !in filtered) {
+            stopPreview()
+        }
         val adaptiveEnabled = if (remote == null) prefs.adaptiveVoicesEnabled else remotePlan?.isSingle == false
         val activeRole = if (adaptiveEnabled) editingRole else VoiceRole.NARRATOR
         val assigned = if (prefs.adaptiveVoicesEnabled) prefs.roleModel(activeRole)?.takeIf { it in downloaded } else null
@@ -2139,8 +2152,10 @@ class AudioSheetController(
                 background = UiTheme.circle(if (isPreviewing) p.accentBlue else p.inlineHighlightBg)
                 setColorFilter(if (isPreviewing) onAccentColor(p.accentBlue) else p.primaryText)
                 isFocusable = true
-                contentDescription = if (isPreviewing) tr("Зупинити прослуховування", "Stop preview")
-                    else tr("Прослухати голос", "Preview voice")
+                val voiceLabel = if (isPrivateServerVoice(voice)) privateVoiceName(voice)
+                    else HolosVoiceCatalog.info(if (remote == null) voice else localVoiceName(voice)).displayName
+                contentDescription = if (isPreviewing) tr("Зупинити прослуховування: $voiceLabel", "Stop preview: $voiceLabel")
+                    else tr("Прослухати голос: $voiceLabel", "Preview voice: $voiceLabel")
                 setOnClickListener { toggleVoicePreview(model, voice, remote) }
             }
             previewRowViews[voice] = row to previewBtn
@@ -2211,6 +2226,19 @@ class AudioSheetController(
     }
 
     private fun onVoiceRowClicked(model: TtsModelId, voice: String, role: VoiceRole) {
+        val unchanged = if (prefs.adaptiveVoicesEnabled) {
+            prefs.roleModel(role) == model && prefs.roleVoice(role) == voice
+        } else {
+            prefs.selectedTtsModelId == model && prefs.selectedVoice == voice
+        }
+        if (unchanged) {
+            if (!prefs.adaptiveVoicesEnabled) {
+                stopPreview()
+                voicePage.visibility = View.GONE
+                playerPageScroll.visibility = View.VISIBLE
+            }
+            return
+        }
         if (prefs.adaptiveVoicesEnabled) prefs.assignRoleVoice(role, model, voice)
         else prefs.assignNarratorVoice(model, voice)
         callbacks.onVoiceSelected(voice)
@@ -2245,8 +2273,10 @@ class AudioSheetController(
             btn.setImageResource(if (playing) R.drawable.ic_stop else R.drawable.ic_play)
             btn.background = UiTheme.circle(if (playing) p.accentBlue else p.inlineHighlightBg)
             btn.setColorFilter(if (playing) onAccentColor(p.accentBlue) else p.primaryText)
-            btn.contentDescription = if (playing) tr("Зупинити прослуховування", "Stop preview")
-                else tr("Прослухати голос", "Preview voice")
+            val voiceLabel = if (isPrivateServerVoice(voice)) privateVoiceName(voice)
+                else HolosVoiceCatalog.info(localVoiceName(voice)).displayName
+            btn.contentDescription = if (playing) tr("Зупинити прослуховування: $voiceLabel", "Stop preview: $voiceLabel")
+                else tr("Прослухати голос: $voiceLabel", "Preview voice: $voiceLabel")
         }
     }
 
