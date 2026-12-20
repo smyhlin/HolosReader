@@ -690,6 +690,9 @@ class MediaOverlayPlaybackController internal constructor(
             // Offload uncached extraction and new MediaPlayer preparation off the main thread
             // without holding playerLock across I/O.
             cancelActivePoll()
+            // Retire any outgoing player before queueing a different file so audio never plays
+            // past clipEnd while the replacement extracts or prepares off-thread.
+            releasePlayerLocked()
             val requestedIdx = idx
             val requestedClip = clip
             val isStale = {
@@ -714,7 +717,7 @@ class MediaOverlayPlaybackController internal constructor(
                             reason = "Missing or unreadable audio entry: $audioPath",
                             terminalMessage = "Media Overlay audio missing ($audioPath); switch to synthesized TTS mode.",
                             gen = gen,
-                            startPlaying = startPlaying,
+                            startPlaying = startPlaying && !pausedFlag.get(),
                         )
                     }
                     return@Runnable
@@ -742,10 +745,11 @@ class MediaOverlayPlaybackController internal constructor(
                             reason = "Invalid or unplayable audio stream: $audioPath",
                             terminalMessage = "Media Overlay audio could not be decoded ($audioPath); switch to synthesized TTS mode.",
                             gen = gen,
-                            startPlaying = startPlaying,
+                            startPlaying = startPlaying && !pausedFlag.get(),
                         )
                         return@publishOnMain
                     }
+                    val effectiveStartPlaying = startPlaying && !pausedFlag.get()
                     val installed = installPreparedPlayer(
                         prepared = prepared,
                         audioFile = extracted,
@@ -754,9 +758,10 @@ class MediaOverlayPlaybackController internal constructor(
                         gen = gen,
                         attempt = attempt,
                         clipIndex = requestedIdx,
-                        startPlaying = startPlaying && !pausedFlag.get(),
+                        startPlaying = effectiveStartPlaying,
                     )
                     if (!installed) {
+                        if (isStale()) return@publishOnMain
                         handleClipLoadFailure(
                             doc = doc,
                             failedIdx = requestedIdx,
@@ -764,11 +769,11 @@ class MediaOverlayPlaybackController internal constructor(
                             reason = "Invalid or unplayable audio stream: $audioPath",
                             terminalMessage = "Media Overlay audio could not be decoded ($audioPath); switch to synthesized TTS mode.",
                             gen = gen,
-                            startPlaying = startPlaying,
+                            startPlaying = startPlaying && !pausedFlag.get(),
                         )
                         return@publishOnMain
                     }
-                    finalizeClipActivation(requestedClip, requestedIdx, targetPosMs, gen, attempt, startPlaying)
+                    finalizeClipActivation(requestedClip, requestedIdx, targetPosMs, gen, attempt, effectiveStartPlaying)
                 }
             }
             if (ioExecutor != null) {
@@ -890,6 +895,7 @@ class MediaOverlayPlaybackController internal constructor(
         gen: Long,
         startPlaying: Boolean,
     ) {
+        if (sessionGen.get() != gen || !playingFlag.get()) return
         val nextPlayable = EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, failedIdx + 1, skipNotesEnabled)
         recordFallback(
             MediaOverlayFallbackEvent(
@@ -900,7 +906,13 @@ class MediaOverlayPlaybackController internal constructor(
             )
         )
         if (nextPlayable != null) {
-            playClipAt(nextPlayable, explicitPositionMs = null, gen = gen, previousClip = null, startPlaying = startPlaying)
+            playClipAt(
+                nextPlayable,
+                explicitPositionMs = null,
+                gen = gen,
+                previousClip = null,
+                startPlaying = startPlaying && !pausedFlag.get(),
+            )
         } else {
             stopWithFallbackError(terminalMessage)
         }
