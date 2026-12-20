@@ -38,7 +38,7 @@ object UkrainianTextNormalizer {
     private val RE_RUN_STARS = Regex("[★⭐✪✦]{2,}")
     private val RE_NUM_STARS = Regex("(?<!\\d)(\\d+)\\s*[★⭐✪✦]")
 
-    private val RE_SPACE_GROUPED = Regex("""(?<![\d.,])([1-9]\d{0,2})(?: \d{3})+(?!\d)""")
+    private val RE_SPACE_GROUPED = Regex("""(?<![\d.,])(?<!\d:)([1-9]\d{0,2})(?: \d{3})+(?!\d)""")
     private val RE_COMMA_GROUPED = Regex("""(?<![\d.,])([1-9]\d{0,2})(,\d{3})+(?!\d|,\d)""")
     private val RE_CYRILLIC = Regex("""\p{IsCyrillic}""")
     private const val UNARY_SIGN = """(?:(?<![\p{L}\p{N}])[+±−-])?"""
