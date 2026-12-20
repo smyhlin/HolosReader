@@ -129,9 +129,9 @@ class RemoteSaveService : Service() {
                     api = ReaderApiException(ReaderApiProblem.NARRATION_CONTROLS_UNAVAILABLE),
                 )
             }
-            fun stillAllowed(): Boolean = handle.canCommit {
-                settings.isAllowed(req.endpoint) &&
-                    settings.remoteVoicePlan(req.endpoint) == req.adaptivePlan &&
+            fun permissionAllowed(): Boolean = settings.isAllowed(req.endpoint)
+            fun configMatches(): Boolean =
+                settings.remoteVoicePlan(req.endpoint) == req.adaptivePlan &&
                     settings.flashSrFor(req.endpoint) == req.flashSr &&
                     !settings.needsFlashSrChoice(req.endpoint) &&
                     settings.emotionWasRequested(req.endpoint) == (req.emotion != null) &&
@@ -140,10 +140,13 @@ class RemoteSaveService : Service() {
                     settings.narrationControlMatches(req.endpoint, req.narrationControl) &&
                     (req.singleVoiceProfile == null || settings.verifiedSingleVoiceProfile(req.endpoint) == req.singleVoiceProfile) &&
                     (req.emotion == null || settings.overview()?.voice?.name == req.primary)
+            fun stillAllowed(): Boolean = handle.canCommit {
+                permissionAllowed() && configMatches()
             }
             if (!stillAllowed()) {
                 handle.cancellation.check()
-                throw ReaderSaveException(ReaderSaveStage.DISCOVER, ReaderSaveProblem.CONSENT)
+                val problem = if (permissionAllowed()) ReaderSaveProblem.SETTINGS_CHANGED else ReaderSaveProblem.CONSENT
+                throw ReaderSaveException(ReaderSaveStage.DISCOVER, problem)
             }
             val pronunciations = HolosEngineHolder.getRemotePronunciations(appContext)
             val directory = TtsPlaybackController.offlineDir(appContext)
@@ -240,7 +243,16 @@ class RemoteSaveService : Service() {
                 )
             }
         }
-        main.post { finishRun(run, result) }
+        val normalizedResult = result.recoverCatching { err ->
+            if (err is ReaderSaveException && err.problem == ReaderSaveProblem.CONSENT) {
+                val settings = ReaderServerSettings(appContext)
+                if (settings.isAllowed(req.endpoint)) {
+                    throw ReaderSaveException(err.stage, ReaderSaveProblem.SETTINGS_CHANGED, err.limit, err.api, err.jobFailure)
+                }
+            }
+            throw err
+        }
+        main.post { finishRun(run, normalizedResult) }
     }
 
     private fun finishRun(run: ActiveRun, result: Result<*>) {
@@ -339,7 +351,10 @@ class RemoteSaveService : Service() {
     private fun notification(status: RemoteSaveStatus): Notification {
         val openIntent = Intent(this, ReaderActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            data = Uri.parse("holos-remote-save-open:${Uri.encode(status.operationId)}")
             if (status.bookId.isNotBlank()) putExtra(ReaderActivity.EXTRA_BOOK_ID, status.bookId)
+            putExtra(EXTRA_REMOTE_SAVE_CHAPTER_INDEX, status.chapterIndex)
+            putExtra(EXTRA_OPERATION_ID, status.operationId)
         }
         val open = PendingIntent.getActivity(
             this,
@@ -396,6 +411,7 @@ class RemoteSaveService : Service() {
     companion object {
         internal const val ACTION_CANCEL = "com.holos.reader.action.CANCEL_REMOTE_SAVE"
         internal const val EXTRA_OPERATION_ID = "operation_id"
+        internal const val EXTRA_REMOTE_SAVE_CHAPTER_INDEX = "remote_save_chapter_index"
         private const val CHANNEL_ID = "remote_chapter_save"
         private const val NOTIFICATION_ID = 4301
         private const val RESULT_NOTIFICATION_ID = 4302
@@ -556,6 +572,8 @@ internal fun formatRemoteSaveErrorMessage(
             tr("Розділ перевищує ліміт сервера: ${failure.limit} байтів.", "The chapter exceeds the server limit of ${failure.limit} bytes.")
         ReaderSaveProblem.CONSENT ->
             tr("Увімкніть віддалене озвучення для цього сервера й повторіть.", "Enable remote narration for this server and try again.")
+        ReaderSaveProblem.SETTINGS_CHANGED ->
+            tr("Налаштування озвучення змінилися під час збереження. Повторіть збереження.", "Narration settings changed during save. Try saving again.")
         ReaderSaveProblem.TIMED_OUT ->
             tr("Сервер не завершив озвучення розділу. Перевірте сервер і повторіть.", "The server did not finish the chapter. Check the server and try again.")
         ReaderSaveProblem.JOB_STOPPED -> when (failure.jobFailure) {

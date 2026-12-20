@@ -2942,6 +2942,11 @@ class AudioSheetController(
                     Toast.makeText(activity, status.message, Toast.LENGTH_LONG).show()
                 }
             }
+        } else if (status.terminal == RemoteSaveTerminal.SUCCEEDED && (!isVisible() || playerPageScroll.visibility != View.VISIBLE)) {
+            activity.runOnUiThread {
+                if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                Toast.makeText(activity, status.message, Toast.LENGTH_SHORT).show()
+            }
         }
         return true
     }

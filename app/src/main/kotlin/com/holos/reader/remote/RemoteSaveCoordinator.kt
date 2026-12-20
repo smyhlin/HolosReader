@@ -452,11 +452,15 @@ internal class RemoteSaveCoordinator {
     }
 
     fun markResultPresented(operationId: String) {
+        val updated: RemoteSaveStatus
+        val snapshot: List<Observer>
         synchronized(lock) {
             val current = status ?: return
-            if (current.operationId == operationId && !current.resultPresented) {
-                status = current.copy(resultPresented = true)
-            }
+            if (current.operationId != operationId || current.resultPresented) return
+            updated = current.copy(resultPresented = true)
+            status = updated
+            snapshot = observers.values.toList()
         }
+        snapshot.forEach { it.listener(updated) }
     }
 }

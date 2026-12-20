@@ -700,6 +700,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         when (resolveReaderNewIntentAction(book?.id, incomingBookId)) {
             NewIntentBookAction.KEEP_CURRENT -> {
                 setIntent(intent)
+                handleRemoteSaveNotificationIntent(intent)
             }
             NewIntentBookAction.SWITCH_BOOK -> {
                 val targetId = incomingBookId?.trim().orEmpty()
@@ -712,6 +713,48 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 setIntent(intent)
                 recreate()
             }
+        }
+    }
+
+
+    private var handledRemoteSaveNotificationOpId: String? = null
+
+    private fun handleRemoteSaveNotificationIntent(targetIntent: Intent?) {
+        val opId = targetIntent?.getStringExtra(com.holos.reader.remote.RemoteSaveService.EXTRA_OPERATION_ID)
+            ?.takeIf { it.isNotBlank() } ?: return
+        if (handledRemoteSaveNotificationOpId == opId) return
+        val status = com.holos.reader.remote.RemoteSaveService.status ?: return
+        if (status.operationId != opId || status.running || status.resultPresented) {
+            handledRemoteSaveNotificationOpId = opId
+            return
+        }
+        val currentBookId = book?.id ?: return
+        if (status.bookId != currentBookId) return
+        if (status.chapterIndex == chapterIndex) {
+            handledRemoteSaveNotificationOpId = opId
+            if (::audioSheet.isInitialized) audioSheet.onActivityResumed()
+            return
+        }
+        if (status.terminal == com.holos.reader.remote.RemoteSaveTerminal.FAILED ||
+            status.terminal == com.holos.reader.remote.RemoteSaveTerminal.TIMED_OUT
+        ) {
+            handledRemoteSaveNotificationOpId = opId
+            com.holos.reader.remote.RemoteSaveService.markResultPresented(opId)
+            val failedChapter = status.chapterIndex
+            val title = tr(
+                "Не вдалося зберегти аудіо: ${status.title}",
+                "Could not save audio: ${status.title}",
+            )
+            UiTheme.showThemedDialog(
+                UiTheme.dialogBuilder(this, UiTheme.readerPalette(prefs))
+                    .setTitle(title)
+                    .setMessage(status.message)
+                    .setPositiveButton(tr("Відкрити розділ", "Open chapter")) { _, _ ->
+                        loadChapter(failedChapter, scrollToBlock = 0, autoPlay = false)
+                    }
+                    .setNegativeButton(tr("Закрити", "Dismiss"), null),
+                prefs.effectiveReaderTheme,
+            )
         }
     }
 
@@ -760,6 +803,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (::audioSheet.isInitialized) {
             audioSheet.onActivityResumed()
         }
+        handleRemoteSaveNotificationIntent(intent)
     }
 
     override fun onPause() {

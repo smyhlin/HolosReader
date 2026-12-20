@@ -798,4 +798,16 @@ class RemoteSaveCoordinatorTest {
             }
         }
     }
+
+    @Test
+    fun markResultPresentedNotifiesObserversSoSheetRestoresPriorDownload_R690() {
+        val coordinator = RemoteSaveCoordinator()
+        val seen = mutableListOf<RemoteSaveStatus?>()
+        coordinator.observe(listener = { seen.add(it) }, onTerminal = { false })
+        val handle = coordinator.start("book-1", 0, "Ch 1", "Connecting", emotion = false)!!
+        coordinator.finish(handle.operationId, RemoteSaveTerminal.FAILED, "Network error")
+        assertEquals(false, seen.last()?.resultPresented)
+        coordinator.markResultPresented(handle.operationId)
+        assertEquals(true, seen.last()?.resultPresented)
+    }
 }
