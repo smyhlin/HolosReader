@@ -262,6 +262,7 @@ object EpubMediaOverlayParser {
         )
 
         val seqStack = ArrayList<SeqFrame>(8)
+        val nsStack = ArrayList<Map<String, String>>(8)
         var seqCounter = 0
 
         var inPar = false
@@ -331,10 +332,21 @@ object EpubMediaOverlayParser {
             val tagName = fullTagName.substringAfter(':')
             val attrs = if (sp >= 0) stripped.substring(sp + 1) else ""
 
+            val currentNs = if (!isClose) {
+                val parent = nsStack.lastOrNull().orEmpty()
+                val decls = parseXmlnsDeclarations(attrs)
+                if (decls.isEmpty()) parent else parent + decls
+            } else {
+                nsStack.lastOrNull().orEmpty()
+            }
+            if (!isClose && !selfClose) {
+                nsStack.add(currentNs)
+            }
+
             when (tagName) {
                 "seq", "body" -> {
                     if (!isClose && !selfClose) {
-                        val types = parseEpubTypes(attrs)
+                        val types = parseEpubTypes(attrs, currentNs)
                         val seqId = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
                             ?: "seq_${++seqCounter}"
                         val escType = types.firstOrNull { it in ESCAPABLE_TYPES }
@@ -348,7 +360,7 @@ object EpubMediaOverlayParser {
                         if (inPar) flushPar()
                         inPar = true
                         parId = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
-                        parTypes = parseEpubTypes(attrs)
+                        parTypes = parseEpubTypes(attrs, currentNs)
                         if (selfClose) flushPar()
                     } else if (inPar) {
                         flushPar()
@@ -370,6 +382,9 @@ object EpubMediaOverlayParser {
                         }
                     }
                 }
+            }
+            if (isClose && nsStack.isNotEmpty()) {
+                nsStack.removeAt(nsStack.lastIndex)
             }
         }
         if (inPar) flushPar()
@@ -601,8 +616,29 @@ object EpubMediaOverlayParser {
         return acc + clamped
     }
 
-    private fun parseEpubTypes(attrs: String): Set<String> {
-        val raw = fastAttr(attrs, "epub:type") ?: fastAttr(attrs, "type") ?: return emptySet()
+    private fun parseXmlnsDeclarations(attrs: String): Map<String, String> {
+        val match = Regex("""\bxmlns:([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+        val out = LinkedHashMap<String, String>()
+        for (m in match.findAll(attrs)) {
+            val prefix = m.groupValues[1]
+            val uri = m.groupValues[2].ifEmpty { m.groupValues[3] }.trim()
+            out[prefix] = uri
+        }
+        return out
+    }
+
+    private fun parseEpubTypes(attrs: String, ns: Map<String, String> = emptyMap()): Set<String> {
+        val epubOpsUri = "http://www.idpf.org/2007/ops"
+        val attrMatch = Regex("""(?:^|\s)([A-Za-z_][\w.-]*:)?type\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+        val raw = attrMatch.findAll(attrs).firstOrNull { m ->
+            val prefix = m.groupValues[1].removeSuffix(":")
+            if (prefix.isEmpty()) true
+            else {
+                val bound = ns[prefix]
+                if (bound != null) bound.equals(epubOpsUri, ignoreCase = true)
+                else prefix.equals("epub", ignoreCase = true)
+            }
+        }?.let { it.groupValues[2].ifEmpty { it.groupValues[3] } } ?: return emptySet()
         return raw.trim()
             .split(Regex("""\s+"""))
             .map { it.lowercase() }
@@ -641,7 +677,21 @@ object EpubMediaOverlayParser {
         val entry = zip.getEntry(norm)
             ?: zip.entries().asSequence().firstOrNull { it.name.equals(norm, ignoreCase = true) }
             ?: return null
-        return zip.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
+        val bytes = zip.getInputStream(entry).use { it.readBytes() }
+        return decodeXmlBytes(bytes)
+    }
+
+    internal fun decodeXmlBytes(bytes: ByteArray): String {
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        return String(bytes, Charsets.UTF_8)
     }
 
     private fun findTagEnd(xml: String, from: Int): Int {

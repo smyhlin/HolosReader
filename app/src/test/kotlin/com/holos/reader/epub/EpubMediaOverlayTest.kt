@@ -406,4 +406,34 @@ class EpubMediaOverlayTest {
             return dest
         }
     }
+
+    @Test
+    fun r740_decodesUtf16BomSmilXml() {
+        val xml = "<smil><body/></smil>"
+        val le = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + xml.toByteArray(Charsets.UTF_16LE)
+        val be = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + xml.toByteArray(Charsets.UTF_16BE)
+        val u8 = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + xml.toByteArray(Charsets.UTF_8)
+        assertEquals(xml, EpubMediaOverlayParser.decodeXmlBytes(le))
+        assertEquals(xml, EpubMediaOverlayParser.decodeXmlBytes(be))
+        assertEquals(xml, EpubMediaOverlayParser.decodeXmlBytes(u8))
+    }
+
+    @Test
+    fun r808_honorsAlternatePrefixForEpubOpsNamespace() {
+        val smil = """
+            <smil xmlns="http://www.w3.org/ns/SMIL" xmlns:pub="http://www.idpf.org/2007/ops">
+              <body>
+                <par id="p1"><text src="ch1.xhtml#a"/><audio src="ch1.mp3" clipBegin="0s" clipEnd="10s"/></par>
+                <par id="p2" pub:type="footnote"><text src="ch1.xhtml#b"/><audio src="ch1.mp3" clipBegin="10s" clipEnd="20s"/></par>
+                <seq id="s1" pub:type="other" xmlns:pub="https://example.org/other">
+                  <par id="p3" pub:type="footnote"><text src="ch1.xhtml#c"/><audio src="ch1.mp3" clipBegin="20s" clipEnd="30s"/></par>
+                </seq>
+              </body>
+            </smil>
+        """.trimIndent()
+        val doc = EpubMediaOverlayParser.parseSmil(smil, "OEBPS/ch1.smil", 0, "OEBPS/ch1.xhtml")
+        assertEquals(false, doc.clips[0].isSkippable)
+        assertEquals(true, doc.clips[1].isSkippable)
+        assertEquals(false, doc.clips[2].isSkippable)
+    }
 }
