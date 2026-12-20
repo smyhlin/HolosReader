@@ -482,7 +482,7 @@ private val OPDS_VOL_TOKEN_REGEX = Regex(
 )
 private val OPDS_HASH_VOL_REGEX = Regex("""#0*(\d+(?:[.,]\d+)?)(?=$|[\s_\-.)\]])""")
 private val OPDS_INLINE_SUFFIX_REGEX = Regex(
-    """(?i)(?:\s*[,:\-–—]\s*|\s+)(?:vol(?:ume)?|том|т\.|book|книга|#)\.?\s*0*(\d+(?:[.,]\d+)?)(?:.*)?$"""
+    """(?i)(?:\s*[,:\-–—]\s*|\s+)(?:vol(?:ume)?|том|т\.|book|книга|#)\.?\s*0*(\d+(?:[.,]\d+)?)(?:\b.*)?$"""
 )
 private val OPDS_TRAILING_NUM_REGEX = Regex(
     """(?i)(?:^|[\s_\-.])0*(\d+(?:[.,]\d+)?)(?:[\s_\-.]*(?:ua|uk|en|ru|jp|epub|final|v\d+|rev\d+))*$"""
@@ -499,7 +499,7 @@ internal fun formatOpdsVolumeNumber(num: Double): String {
 }
 
 private fun normalizeOpdsSeriesKey(raw: String): String =
-    raw.lowercase(Locale.ROOT)
+    java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFC).lowercase(Locale.ROOT)
         .replace(Regex("""[\s ]+"""), " ")
         .trim()
         .trimEnd(':', '-', '–', '—', ',', '.')
@@ -558,7 +558,7 @@ internal fun parseOpdsVolume(entry: OpdsEntry): OpdsParsedVolume? {
         val looksLikeVolOrFile = volNum != null ||
             right.contains('_') ||
             right.endsWith(".epub", ignoreCase = true) ||
-            Regex("""(?i)(vol|volume|том|book|part|ss|ex|extra|prologue|epilogue|side|afterword|bonus)""").containsMatchIn(right)
+            Regex("""(?i)\b(vol|volume|том|book|part|ss|ex|extra|prologue|epilogue|side|afterword|bonus)\b""").containsMatchIn(right)
         val key = normalizeOpdsSeriesKey(left)
         if (key.length >= 2 && right.isNotBlank() && looksLikeVolOrFile) {
             return OpdsParsedVolume(
