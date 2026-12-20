@@ -188,7 +188,7 @@ internal class ReaderApiV1(
         private const val MAX_CAPABILITIES_JSON_VALUES = 64_000
     }
 
-    private fun sleepCancellable(totalMs: Long, cancel: ReaderRequestCancellation) {
+    internal fun sleepCancellable(totalMs: Long, cancel: ReaderRequestCancellation) {
         var remaining = totalMs.coerceAtLeast(0L)
         while (remaining > 0L) {
             cancel.check()
