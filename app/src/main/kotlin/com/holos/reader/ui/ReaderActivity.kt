@@ -1903,8 +1903,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         return (chStart + (frac * (chPages - 1)).roundToInt() + 1).coerceIn(1, totalBookPages.coerceAtLeast(1))
     }
 
-    private fun currentAnchorBlock(): Int =
-        if (controller.isPlaying) activeBlockIndex.coerceAtLeast(0) else viewportBlockIndex.coerceAtLeast(0)
+    private fun currentAnchorBlock(): Int {
+        val overlayActive = ::mediaOverlayController.isInitialized &&
+            (mediaOverlayController.isPlaying || mediaOverlayController.isPaused)
+        return if (controller.isPlaying || overlayActive) {
+            activeBlockIndex.coerceAtLeast(0)
+        } else {
+            viewportBlockIndex.coerceAtLeast(0)
+        }
+    }
 
     private fun chapterTitleLabel(title: String?, index: Int, totalChapters: Int): String =
         title ?: tr("Розділ ${index + 1} / $totalChapters", "Chapter ${index + 1} / $totalChapters")
@@ -1917,6 +1924,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         targetFragment: String? = null,
         targetExcerpt: String? = null,
         playbackNotBeforeMs: Long = 0,
+        isOverlayChapterEntry: Boolean = false,
         onCommitted: (() -> Unit)? = null,
     ) {
         dismissInlineSelection()
@@ -2180,13 +2188,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                 (!::mediaOverlayController.isInitialized || !mediaOverlayController.isPlaying) &&
                                 internalPreviewAudio.automaticPlaybackAllowed
                             ) {
-                                startPlaybackAt(speakStart)
+                                startPlaybackAt(speakStart, isChapterEntry = isOverlayChapterEntry)
                             }
                         }
                         delayedChapterPlayback = resume
                         readerUiHandler.postDelayed(resume, delay)
                     } else {
-                        startPlaybackAt(speakStart)
+                        startPlaybackAt(speakStart, isChapterEntry = isOverlayChapterEntry)
                     }
                 }
             }
@@ -2211,6 +2219,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         blockIdx: Int,
         allowMeteredPcmFallbackOnce: Boolean = false,
         isPlainIdleResume: Boolean = false,
+        isChapterEntry: Boolean = false,
     ) {
         activeMeteredPcmConsentDialog?.dismiss()
         activeMeteredPcmConsentDialog = null
@@ -2218,6 +2227,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             blockIdx,
             allowMeteredPcmFallbackOnce = allowMeteredPcmFallbackOnce,
             isPlainIdleResume = isPlainIdleResume,
+            isChapterEntry = isChapterEntry,
         )
     }
 
@@ -2319,6 +2329,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         explicitOfflineWavFile: java.io.File? = null,
         offlineOnly: Boolean = false,
         isPlainIdleResume: Boolean = false,
+        isChapterEntry: Boolean = false,
     ) {
         if (currentBlocks.isEmpty() || chapterLoadPending) return
         cancelDelayedChapterPlayback()
@@ -2342,6 +2353,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 skipNotes = prefs.mediaOverlaySkipNotes,
                 isPlainIdleResume = isPlainIdleResume,
                 savedResume = savedResume,
+                isChapterEntry = isChapterEntry,
             )) {
                 is com.holos.reader.tts.MediaOverlayStartTargetResolver.Resolution.Play -> {
                     controller.stop()
@@ -2371,7 +2383,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         miniPlayerPill.visibility = View.VISIBLE
         saveProgress(idx, com.holos.reader.tts.ProgressEvent.NAVIGATION)
         val offlineFile = explicitOfflineWavFile ?: book?.let {
-            TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs, currentBlocks)
+            TtsPlaybackController.resolveValidOfflineChapterFile(this, it.id, chapterIndex, prefs, currentBlocks)
+                ?: TtsPlaybackController.offlineChapterFile(this, it.id, chapterIndex, prefs, currentBlocks)
         }
         val expectedLocalDigest = if (explicitOfflineWavFile == null) {
             com.holos.reader.tts.AudioCacheRecipe.chapterContentDigest(currentBlocks).takeIf { it.isNotEmpty() }
@@ -2595,7 +2608,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 val stoppedForSleep = sleepAndLoopCoordinator.consumeChapterEndStop()
                 val nextLinear = nextLinearChapterIndex.takeIf { !stoppedForSleep && prefs.autoAdvanceChapter }
                 if (nextLinear != null) {
-                    loadChapter(nextLinear, scrollToBlock = 0, autoPlay = true)
+                    loadChapter(nextLinear, scrollToBlock = 0, autoPlay = true, isOverlayChapterEntry = true)
                 } else {
                     ReaderAudioService.stopIfOwner(this@ReaderActivity, mediaOverlayController)
                     miniPlayBtn.setImageResource(R.drawable.ic_play)
@@ -2838,6 +2851,44 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun jumpBlock(delta: Int) {
         if (currentBlocks.isEmpty()) return
+        val overlayActive = ::mediaOverlayController.isInitialized &&
+            (mediaOverlayController.isPlaying || mediaOverlayController.isPaused)
+        val overlay = currentChapterOverlay
+        if (overlayActive && overlay != null) {
+            val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
+            val targetClip = com.holos.reader.tts.MediaOverlayStartTargetResolver.resolveRelativeParagraphTarget(
+                doc = overlay,
+                chapter = chapterSnapshot,
+                currentBlockIndex = activeBlockIndex.coerceAtLeast(0),
+                delta = delta,
+                skipNotes = prefs.mediaOverlaySkipNotes,
+            ) ?: return
+            if (mediaOverlayController.seekToClip(targetClip, allowSkippable = false)) {
+                val targetBlock = com.holos.reader.epub.EpubMediaOverlayParser.resolveClipInChapter(
+                    overlay.clips[targetClip],
+                    chapterSnapshot,
+                    overlay.spineIndex,
+                    overlay.spineHref,
+                )?.blockIndex
+                if (targetBlock != null) {
+                    activeBlockIndex = targetBlock
+                    saveProgress(targetBlock, com.holos.reader.tts.ProgressEvent.NAVIGATION)
+                    val (posMs, durMs) = mediaOverlayController.currentChapterTimingMs()
+                    ReaderAudioService.refresh(
+                        context = this,
+                        positionMs = posMs,
+                        durationMs = durMs,
+                        speed = mediaOverlayController.playbackSpeed,
+                        owner = mediaOverlayController,
+                        ownershipGen = ReaderAudioService.currentOwnershipGenerationIfOwner(mediaOverlayController),
+                    )
+                    if (::audioSheet.isInitialized && audioSheet.isVisible()) {
+                        audioSheet.updateState(targetBlock, mediaOverlayController.isPlaying, mediaOverlayController.isPaused)
+                    }
+                }
+            }
+            return
+        }
         val target = com.holos.reader.tts.NarrationPlan.adjacentSpokenBlock(
             blocks = currentBlocks,
             currentBlockIndex = activeBlockIndex.coerceAtLeast(0),
@@ -3033,7 +3084,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             Toast.makeText(this, tr("Це крайній розділ книги", "Reached the boundary chapter"), Toast.LENGTH_SHORT).show()
             return
         }
-        loadChapter(resolved, scrollToBlock = 0, autoPlay = autoPlay)
+        val isOverlayEntry = autoPlay && prefs.audioPlaybackMode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
+        loadChapter(resolved, scrollToBlock = 0, autoPlay = autoPlay, isOverlayChapterEntry = isOverlayEntry)
     }
 
     private fun saveProgress(

@@ -1,6 +1,7 @@
 package com.holos.reader.tts
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -15,6 +16,9 @@ object OfflineStorageManager {
     private val REMOTE_STAGING_DIR_PREFIXES = listOf(".reader-audio-", ".reader-emotion-")
 
     private val lock = Any()
+    private val storageMutationGen = AtomicLong(0L)
+
+    fun mutationGeneration(): Long = storageMutationGen.get()
     private val readers = HashMap<String, Int>()
     private val writers = HashSet<String>()
     private val activeStagingDirs = HashSet<String>()
@@ -75,6 +79,9 @@ object OfflineStorageManager {
                     failed++
                 }
             }
+        }
+        if (deleted > 0) {
+            storageMutationGen.incrementAndGet()
         }
         return DeletionResult(freed, deleted, skipped, failed)
     }

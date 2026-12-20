@@ -52,9 +52,21 @@ object MediaOverlayStartTargetResolver {
         skipNotes: Boolean,
         isPlainIdleResume: Boolean,
         savedResume: MediaOverlayResumeState?,
+        isChapterEntry: Boolean = false,
     ): Resolution {
         if (doc.clips.isEmpty()) {
             return Resolution.Unavailable(UnavailableReason.NO_PLAYABLE_CLIPS)
+        }
+
+        if (isChapterEntry) {
+            val firstPlayable = EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, 0, skipNotes)
+                ?: return Resolution.Unavailable(UnavailableReason.NO_PLAYABLE_CLIPS)
+            return Resolution.Play(
+                clipIndex = firstPlayable,
+                audioPositionMs = null,
+                allowSkippableStart = false,
+                usedResumeCheckpoint = false,
+            )
         }
 
         if (isPlainIdleResume && savedResume != null && savedResume.chapterIndex == chapterIndex) {
@@ -138,5 +150,42 @@ object MediaOverlayStartTargetResolver {
             allowSkippableStart = false,
             usedResumeCheckpoint = false,
         )
+    }
+
+    /**
+     * R737: Resolves the next/previous recorded paragraph clip during Authored Audio playback
+     * (playing or paused), skipping unrecorded gaps and excluded skippable notes while staying
+     * within the current chapter boundaries (returning null at outer edges).
+     */
+    fun resolveRelativeParagraphTarget(
+        doc: MediaOverlayDocument,
+        chapter: ParsedChapter,
+        currentBlockIndex: Int,
+        delta: Int,
+        skipNotes: Boolean,
+    ): Int? {
+        if (delta == 0 || doc.clips.isEmpty()) return null
+        if (delta > 0) {
+            return doc.clips.firstOrNull { clip ->
+                if (skipNotes && clip.isSkippable) return@firstOrNull false
+                val target = EpubMediaOverlayParser.resolveClipInChapter(clip, chapter, doc.spineIndex, doc.spineHref)
+                target != null && target.blockIndex > currentBlockIndex
+            }?.index
+        } else {
+            var prevBlock: Int? = null
+            var prevBlockFirstClip: Int? = null
+            for (clip in doc.clips) {
+                if (skipNotes && clip.isSkippable) continue
+                val target = EpubMediaOverlayParser.resolveClipInChapter(clip, chapter, doc.spineIndex, doc.spineHref)
+                    ?: continue
+                if (target.blockIndex < currentBlockIndex) {
+                    if (prevBlock == null || target.blockIndex > prevBlock) {
+                        prevBlock = target.blockIndex
+                        prevBlockFirstClip = clip.index
+                    }
+                }
+            }
+            return prevBlockFirstClip
+        }
     }
 }
