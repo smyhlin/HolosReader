@@ -1886,4 +1886,54 @@ class ReadingSyncP2BatchTest {
         assertEquals("Alive BM", storeB.bookmarks["bm-2"]?.third)
         assertTrue(storeB.listPendingBookRehydrationShas("scope-a").isEmpty())
     }
+
+    @Test
+    fun r727_annotationPayloadLimitIncludesCreatedAtMs() {
+        val createdAtMs = 1_797_379_200_000L
+        val baseWithoutCreatedAt = SyncWireCodec.encodeAnnotationPayload(
+            kind = "NOTE",
+            colorHex = "#FFE082",
+            noteText = "",
+            quote = "Книга",
+            spineIndex = 0,
+            blockIndex = 0,
+            startOffset = 0,
+            endOffset = 5,
+            locatorJson = null,
+            createdAtMs = null,
+        )
+        val baseWithCreatedAt = SyncWireCodec.encodeAnnotationPayload(
+            kind = "NOTE",
+            colorHex = "#FFE082",
+            noteText = "",
+            quote = "Книга",
+            spineIndex = 0,
+            blockIndex = 0,
+            startOffset = 0,
+            endOffset = 5,
+            locatorJson = null,
+            createdAtMs = createdAtMs,
+        )
+        val overhead = baseWithCreatedAt.toByteArray(Charsets.UTF_8).size - baseWithoutCreatedAt.toByteArray(Charsets.UTF_8).size
+        assertTrue("createdAtMs adds wire bytes", overhead > 0)
+
+        val limit = SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES
+        val fitPadLen = limit - baseWithCreatedAt.toByteArray(Charsets.UTF_8).size
+        val atLimit = SyncWireCodec.encodeAnnotationPayload(
+            "NOTE", "#FFE082", "a".repeat(fitPadLen), "Книга", 0, 0, 0, 5, null, createdAtMs = createdAtMs
+        )
+        assertEquals(limit, atLimit.toByteArray(Charsets.UTF_8).size)
+        assertTrue(SyncWireCodec.isPayloadWithinServerLimit(atLimit))
+
+        val overByOne = SyncWireCodec.encodeAnnotationPayload(
+            "NOTE", "#FFE082", "a".repeat(fitPadLen + 1), "Книга", 0, 0, 0, 5, null, createdAtMs = createdAtMs
+        )
+        assertEquals(limit + 1, overByOne.toByteArray(Charsets.UTF_8).size)
+        assertFalse(SyncWireCodec.isPayloadWithinServerLimit(overByOne))
+
+        val overWithoutCreatedAt = SyncWireCodec.encodeAnnotationPayload(
+            "NOTE", "#FFE082", "a".repeat(fitPadLen + 1), "Книга", 0, 0, 0, 5, null, createdAtMs = null
+        )
+        assertTrue("without createdAtMs it would falsely look under limit", SyncWireCodec.isPayloadWithinServerLimit(overWithoutCreatedAt))
+    }
 }
