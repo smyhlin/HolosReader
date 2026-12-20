@@ -1059,6 +1059,7 @@ object AnnotationsDialog {
                     !SyncWireCodec.isPayloadWithinServerLimit(SyncWireCodec.encodeAnnotationPayload(
                         ann.kind.code, ann.colorHex, ann.noteText, ann.quote,
                         ann.spineIndex, ann.blockIndex, ann.startOffset, ann.endOffset, ann.locatorJson,
+                        createdAtMs = ann.createdAtMs.takeIf { it > 0L },
                     ))
                 }
                 val oversizedTag = if (oversized) " · " + tr("Локально (задовга для синхронізації)", "Local only (too large to sync)") else ""
