@@ -120,7 +120,8 @@ object VocabularyReviewDialog {
                 }
                 val title = TextView(activity).apply {
                     val head = item.stressedForm.ifBlank { item.lemma }
-                    text = "$head (${item.sourceLang} → ${item.targetLang})" + if (item.mastered) " ✓" else ""
+                    val posPart = item.partOfSpeech.trim().takeIf { it.isNotEmpty() }?.let { " [$it]" } ?: ""
+                    text = "$head$posPart (${item.sourceLang} → ${item.targetLang})" + if (item.mastered) " ✓" else ""
                     textSize = 15f
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(p.primaryText)

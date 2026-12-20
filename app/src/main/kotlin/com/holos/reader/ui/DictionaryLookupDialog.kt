@@ -321,8 +321,7 @@ object DictionaryLookupDialog {
         root.addView(altScroller, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(loadMoreBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = d(4) })
 
-        // Result card
-        val resultScroll = ScrollView(activity)
+        // Result card (R768: flows naturally inside outer dialog ScrollView so all actions stay reachable)
         val resultContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(d(8), d(8), d(8), d(8))
@@ -362,8 +361,7 @@ object DictionaryLookupDialog {
         resultContainer.addView(translationTv)
         resultContainer.addView(definitionTv)
         resultContainer.addView(exampleTv)
-        resultScroll.addView(resultContainer)
-        root.addView(resultScroll, LinearLayout.LayoutParams(MATCH_PARENT, d(180)))
+        root.addView(resultContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         // Action buttons row
         val actionsRow = LinearLayout(activity).apply {
@@ -434,6 +432,12 @@ object DictionaryLookupDialog {
             )
             loadMoreBtn.visibility = if (canLoadMore) View.VISIBLE else View.GONE
             loadMoreBtn.isEnabled = canLoadMore
+        }
+
+        fun cancelPendingServerRequest() {
+            activeServerCancel?.set(true)
+            activeServerCancel = null
+            lookupSeq++
         }
 
         fun invalidateServerRequest() {
@@ -597,7 +601,7 @@ object DictionaryLookupDialog {
         })
 
         serverSettingsBtn.setOnClickListener {
-            invalidateServerRequest()
+            cancelPendingServerRequest()
             val sLayout = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(d(20), d(10), d(20), d(4))
@@ -640,11 +644,24 @@ object DictionaryLookupDialog {
                 .setTitle(tr("Серверний словник", "Server Dictionary"))
                 .setView(sLayout)
                 .setPositiveButton(tr("Зберегти", "Save")) { _, _ ->
-                    prefs.dictionaryServerLookupEnabled = enableCb.isChecked
-                    prefs.dictionaryServerOrigin = originEt.text.toString().trim()
-                    prefs.dictionaryServerToken = tokenEt.text.toString().trim()
-                    prefs.dictionaryServerAllowExternal = externalCb.isChecked
+                    val newEnabled = enableCb.isChecked
+                    val newOrigin = originEt.text.toString().trim()
+                    val newToken = tokenEt.text.toString().trim()
+                    val newExternal = externalCb.isChecked
+                    val changed = newEnabled != prefs.dictionaryServerLookupEnabled ||
+                        newOrigin != prefs.dictionaryServerOrigin ||
+                        newToken != prefs.dictionaryServerToken ||
+                        newExternal != prefs.dictionaryServerAllowExternal
+                    prefs.dictionaryServerLookupEnabled = newEnabled
+                    prefs.dictionaryServerOrigin = newOrigin
+                    prefs.dictionaryServerToken = newToken
+                    prefs.dictionaryServerAllowExternal = newExternal
                     serverActionsRow.visibility = if (prefs.dictionaryServerLookupEnabled) View.VISIBLE else View.GONE
+                    if (changed || !newEnabled) {
+                        invalidateServerRequest()
+                    } else {
+                        updateLoadMoreButton()
+                    }
                 }
                 .setNegativeButton(tr("Скасувати", "Cancel"), null)
                 .show()
@@ -670,7 +687,7 @@ object DictionaryLookupDialog {
 
         lookupBtn.setOnClickListener { runOfflineLookup(queryEt.text.toString()) }
         toggleDirBtn.setOnClickListener {
-            invalidateServerRequest()
+            cancelPendingServerRequest()
             val directionSeq = lookupSeq
             val rawWord = queryEt.text.toString()
             val installed = engine.supportedLanguagePairs()
@@ -690,9 +707,14 @@ object DictionaryLookupDialog {
             }
         }
 
+        val dialogScroll = ScrollView(activity).apply {
+            isFillViewport = true
+            tag = "dict_outer_scroll"
+            addView(root, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
         val dialog = AlertDialog.Builder(activity)
             .setTitle(tr("Офлайн-словник", "Offline Dictionary"))
-            .setView(root)
+            .setView(dialogScroll)
             .setNegativeButton(tr("Закрити", "Close"), null)
             .create()
 
@@ -715,6 +737,7 @@ object DictionaryLookupDialog {
                     surfaceForm = surface,
                     lemma = lemma,
                     stressedForm = entry?.stressedHeadword ?: surface,
+                    partOfSpeech = entry?.partOfSpeech.orEmpty(),
                     definition = entry?.definition.orEmpty(),
                     translation = entry?.translation.orEmpty(),
                     example = entry?.example.orEmpty(),
@@ -722,7 +745,11 @@ object DictionaryLookupDialog {
                     sourceLang = entry?.sourceLang?.ifBlank { res.resolvedSourceLang } ?: res.resolvedSourceLang,
                     targetLang = entry?.targetLang?.ifBlank { res.targetLang } ?: res.targetLang,
                     dictionaryName = entry?.packName ?: "Manual",
-                    contextSnippet = paragraphText.take(220),
+                    contextSnippet = com.holos.reader.dictionary.VocabularyStore.buildContextSnippet(
+                        paragraphText = paragraphText,
+                        query = surface,
+                        locatorJson = locatorJson,
+                    ),
                     spineIndex = spineIndex,
                     blockIndex = blockIndex,
                     locatorJson = locatorJson,

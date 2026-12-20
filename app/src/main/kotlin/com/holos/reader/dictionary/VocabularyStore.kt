@@ -18,6 +18,7 @@ data class VocabularyEntry(
     val surfaceForm: String,
     val lemma: String,
     val stressedForm: String,
+    val partOfSpeech: String = "",
     val definition: String,
     val translation: String,
     val example: String = "",
@@ -48,6 +49,7 @@ object VocabularyStore {
                 surface_form TEXT NOT NULL,
                 lemma TEXT NOT NULL,
                 stressed_form TEXT NOT NULL DEFAULT '',
+                part_of_speech TEXT NOT NULL DEFAULT '',
                 definition TEXT NOT NULL DEFAULT '',
                 translation TEXT NOT NULL DEFAULT '',
                 example TEXT NOT NULL DEFAULT '',
@@ -68,6 +70,7 @@ object VocabularyStore {
             """
         )
         ensureExampleColumn(db)
+        ensurePartOfSpeechColumn(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vocab_book ON vocabulary_entries(book_id, updated_at DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vocab_lemma ON vocabulary_entries(book_id, lemma)")
     }
@@ -88,6 +91,124 @@ object VocabularyStore {
         }
     }
 
+    private fun ensurePartOfSpeechColumn(db: SQLiteDatabase) {
+        var hasPos = false
+        db.rawQuery("PRAGMA table_info(vocabulary_entries)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0 && c.getString(nameIdx).equals("part_of_speech", ignoreCase = true)) {
+                    hasPos = true
+                    break
+                }
+            }
+        }
+        if (!hasPos) {
+            db.execSQL("ALTER TABLE vocabulary_entries ADD COLUMN part_of_speech TEXT NOT NULL DEFAULT ''")
+        }
+    }
+
+    /**
+     * R735: Center the 220-unit context window on the selected occurrence (validated via locator
+     * UTF-16 range and quote) or a unique match when the query was edited; omit ambiguous context.
+     * Cuts cleanly at grapheme boundaries.
+     */
+    fun buildContextSnippet(
+        paragraphText: String,
+        query: String,
+        locatorJson: String?,
+        maxLen: Int = 220,
+    ): String {
+        val text = paragraphText
+        if (text.isEmpty()) return ""
+        val trimmedQuery = query.trim()
+        var targetStart = -1
+        var targetEnd = -1
+
+        val loc = com.holos.reader.epub.PublicationLocator.fromJson(locatorJson)
+        if (loc != null && loc.startOffset != null && loc.endOffset != null) {
+            val s0 = loc.startOffset
+            val e0 = loc.endOffset
+            if (s0 in 0..text.length && e0 in (s0 + 1)..text.length) {
+                val slice = text.substring(s0, e0)
+                val quote = loc.quote?.trim().orEmpty()
+                val quoteMatchesParagraph = quote.isEmpty() || slice.equals(quote, ignoreCase = true)
+                val queryMatchesSelection = trimmedQuery.isEmpty() ||
+                    slice.trim().equals(trimmedQuery, ignoreCase = true) ||
+                    quote.equals(trimmedQuery, ignoreCase = true)
+                if (quoteMatchesParagraph && queryMatchesSelection) {
+                    targetStart = s0
+                    targetEnd = e0
+                }
+            }
+        }
+
+        if (targetStart < 0 && trimmedQuery.isNotEmpty()) {
+            val lowerText = text.lowercase(Locale.ROOT)
+            val lowerQ = trimmedQuery.lowercase(Locale.ROOT)
+            val first = lowerText.indexOf(lowerQ)
+            if (first >= 0) {
+                val second = lowerText.indexOf(lowerQ, first + lowerQ.length)
+                if (second < 0) {
+                    targetStart = first
+                    targetEnd = (first + trimmedQuery.length).coerceAtMost(text.length)
+                } else {
+                    return ""
+                }
+            } else {
+                return ""
+            }
+        }
+
+        if (text.length <= maxLen) return text
+        if (targetStart < 0) return text.substring(0, snapGraphemeEnd(text, maxLen))
+
+        val focusLen = (targetEnd - targetStart).coerceAtLeast(1)
+        var winStart = (targetStart - (maxLen - focusLen) / 2).coerceAtLeast(0)
+        var winEnd = (winStart + maxLen).coerceAtMost(text.length)
+        if (winEnd == text.length) {
+            winStart = (text.length - maxLen).coerceAtLeast(0)
+        }
+        val prefixClip = winStart > 0
+        val suffixClip = winEnd < text.length
+        val budget = (maxLen - (if (prefixClip) 1 else 0) - (if (suffixClip) 1 else 0)).coerceAtLeast(1)
+        if (winEnd - winStart > budget) {
+            val center = (targetStart + targetEnd) / 2
+            winStart = (center - budget / 2).coerceIn(0, (text.length - budget).coerceAtLeast(0))
+            winEnd = (winStart + budget).coerceAtMost(text.length)
+            if (targetStart < winStart) {
+                winStart = targetStart
+                winEnd = (winStart + budget).coerceAtMost(text.length)
+            } else if (targetEnd > winEnd) {
+                winEnd = targetEnd.coerceAtMost(text.length)
+                winStart = (winEnd - budget).coerceAtLeast(0)
+            }
+        }
+        val snappedStart = snapGraphemeStart(text, winStart)
+        val snappedEnd = snapGraphemeEnd(text, winEnd).coerceAtLeast(snappedStart)
+        val body = text.substring(snappedStart, snappedEnd)
+        return buildString {
+            if (snappedStart > 0) append('…')
+            append(body)
+            if (snappedEnd < text.length) append('…')
+        }
+    }
+
+    private fun snapGraphemeStart(text: String, offset: Int): Int {
+        if (offset <= 0) return 0
+        if (offset >= text.length) return text.length
+        val bi = java.text.BreakIterator.getCharacterInstance(Locale.ROOT)
+        bi.setText(text)
+        return if (bi.isBoundary(offset)) offset else bi.following(offset).takeIf { it != java.text.BreakIterator.DONE } ?: text.length
+    }
+
+    private fun snapGraphemeEnd(text: String, offset: Int): Int {
+        if (offset <= 0) return 0
+        if (offset >= text.length) return text.length
+        val bi = java.text.BreakIterator.getCharacterInstance(Locale.ROOT)
+        bi.setText(text)
+        return if (bi.isBoundary(offset)) offset else bi.preceding(offset).takeIf { it != java.text.BreakIterator.DONE } ?: 0
+    }
+
     /**
      * Stable sense identity within a book and language pair (#395, #642).
      * Distinguishes stressed homographs (e.g. за́мок vs замо́к), distinct definitions, and distinct
@@ -95,7 +216,7 @@ object VocabularyStore {
      */
     fun senseKey(entry: VocabularyEntry): String =
         "${entry.bookId}\u0000${entry.lemma}\u0000${entry.sourceLang}\u0000${entry.targetLang}" +
-            "\u0000${entry.stressedForm}\u0000${entry.definition}\u0000${entry.translation}\u0000${entry.example}"
+            "\u0000${entry.stressedForm}\u0000${entry.partOfSpeech}\u0000${entry.definition}\u0000${entry.translation}\u0000${entry.example}"
 
     fun saveOrUpdate(db: SQLiteDatabase, entry: VocabularyEntry): Long {
         val now = System.currentTimeMillis()
@@ -103,7 +224,7 @@ object VocabularyStore {
             """
             SELECT id FROM vocabulary_entries
             WHERE book_id = ? AND lemma = ? AND source_lang = ? AND target_lang = ?
-              AND stressed_form = ? AND definition = ? AND translation = ? AND example = ?
+              AND stressed_form = ? AND part_of_speech = ? AND definition = ? AND translation = ? AND example = ?
             LIMIT 1
             """.trimIndent(),
             arrayOf(
@@ -112,6 +233,7 @@ object VocabularyStore {
                 entry.sourceLang,
                 entry.targetLang,
                 entry.stressedForm,
+                entry.partOfSpeech,
                 entry.definition,
                 entry.translation,
                 entry.example,
@@ -124,6 +246,7 @@ object VocabularyStore {
             put("surface_form", entry.surfaceForm)
             put("lemma", entry.lemma)
             put("stressed_form", entry.stressedForm)
+            put("part_of_speech", entry.partOfSpeech)
             put("definition", entry.definition)
             put("translation", entry.translation)
             put("example", entry.example)
@@ -182,7 +305,7 @@ object VocabularyStore {
         val out = ArrayList<VocabularyEntry>()
         db.rawQuery(
             """
-            SELECT id, book_id, edition_key, surface_form, lemma, stressed_form, definition, translation,
+            SELECT id, book_id, edition_key, surface_form, lemma, stressed_form, part_of_speech, definition, translation,
                    example, source_lang, target_lang, dictionary_name, context_snippet, spine_index, block_index,
                    start_offset, end_offset, locator_json, review_count, mastered, created_at, updated_at
             FROM vocabulary_entries $clause
@@ -198,22 +321,23 @@ object VocabularyStore {
                         surfaceForm = c.getString(3),
                         lemma = c.getString(4),
                         stressedForm = c.getString(5),
-                        definition = c.getString(6),
-                        translation = c.getString(7),
-                        example = c.getString(8).orEmpty(),
-                        sourceLang = c.getString(9),
-                        targetLang = c.getString(10),
-                        dictionaryName = c.getString(11),
-                        contextSnippet = c.getString(12),
-                        spineIndex = c.getInt(13),
-                        blockIndex = c.getInt(14),
-                        startOffset = c.getInt(15),
-                        endOffset = c.getInt(16),
-                        locatorJson = c.getString(17),
-                        reviewCount = c.getInt(18),
-                        mastered = c.getInt(19) != 0,
-                        createdAtMs = c.getLong(20),
-                        updatedAtMs = c.getLong(21),
+                        partOfSpeech = c.getString(6).orEmpty(),
+                        definition = c.getString(7),
+                        translation = c.getString(8),
+                        example = c.getString(9).orEmpty(),
+                        sourceLang = c.getString(10),
+                        targetLang = c.getString(11),
+                        dictionaryName = c.getString(12),
+                        contextSnippet = c.getString(13),
+                        spineIndex = c.getInt(14),
+                        blockIndex = c.getInt(15),
+                        startOffset = c.getInt(16),
+                        endOffset = c.getInt(17),
+                        locatorJson = c.getString(18),
+                        reviewCount = c.getInt(19),
+                        mastered = c.getInt(20) != 0,
+                        createdAtMs = c.getLong(21),
+                        updatedAtMs = c.getLong(22),
                     )
                 )
             }
@@ -231,6 +355,7 @@ object VocabularyExporter {
         for (e in entries) {
             val head = e.stressedForm.ifBlank { e.lemma }
             append("## ").append(head)
+            if (e.partOfSpeech.isNotBlank()) append(" (").append(e.partOfSpeech).append(")")
             if (e.surfaceForm.isNotBlank() && !e.surfaceForm.equals(head, ignoreCase = true)) {
                 append(" (from *").append(e.surfaceForm).append("*)")
             }
@@ -253,7 +378,7 @@ object VocabularyExporter {
     }
 
     fun toCsv(entries: List<VocabularyEntry>): String = buildString {
-        append("surface_form,lemma,stressed_form,source_lang,target_lang,translation,definition,example,context_snippet,chapter,paragraph,review_count,mastered,dictionary_name\n")
+        append("surface_form,lemma,stressed_form,source_lang,target_lang,translation,definition,example,context_snippet,chapter,paragraph,review_count,mastered,dictionary_name,part_of_speech\n")
         for (e in entries) {
             append(csvCell(e.surfaceForm)).append(',')
             append(csvCell(e.lemma)).append(',')
@@ -268,7 +393,7 @@ object VocabularyExporter {
             append(e.blockIndex + 1).append(',')
             append(e.reviewCount).append(',')
             append(if (e.mastered) "true" else "false").append(',')
-            append(csvCell(e.dictionaryName)).append('\n')
+            append(csvCell(e.dictionaryName)).append(',').append(csvCell(e.partOfSpeech)).append('\n')
         }
     }
 
