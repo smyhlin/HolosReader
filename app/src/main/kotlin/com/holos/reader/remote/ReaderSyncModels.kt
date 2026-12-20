@@ -320,8 +320,37 @@ object SyncWireCodec {
         val canonical = editionGroupId(title, author)
         if (incomingEditionGroupId == canonical) return true
         if (incomingEditionGroupId == legacyUnnormalizedEditionGroupId(title, author)) return true
+        val parsedWork2 = parseWork2Fields(incomingEditionGroupId)
+        if (parsedWork2 != null) {
+            return editionGroupId(parsedWork2.first, parsedWork2.second) == canonical
+        }
         val normalizedIncoming = Normalizer.normalize(incomingEditionGroupId, Normalizer.Form.NFC)
         return normalizedIncoming == canonical
+    }
+
+    /**
+     * R682: Parses `work2:<tLen>:<title>|<aLen>:<author>` using original UTF-16 counts before normalization.
+     * Rejects truncated counts, missing delimiters, or trailing garbage without guessing.
+     */
+    private fun parseWork2Fields(raw: String): Pair<String, String>? {
+        if (!raw.startsWith("work2:")) return null
+        val tColon = raw.indexOf(':', 6)
+        if (tColon <= 6) return null
+        val tLenStr = raw.substring(6, tColon)
+        if (tLenStr.any { it !in '0'..'9' }) return null
+        val tLen = tLenStr.toIntOrNull() ?: return null
+        val tStart = tColon + 1
+        val tEnd = tStart + tLen
+        if (tEnd >= raw.length || raw[tEnd] != '|') return null
+        val aColon = raw.indexOf(':', tEnd + 1)
+        if (aColon <= tEnd + 1) return null
+        val aLenStr = raw.substring(tEnd + 1, aColon)
+        if (aLenStr.any { it !in '0'..'9' }) return null
+        val aLen = aLenStr.toIntOrNull() ?: return null
+        val aStart = aColon + 1
+        val aEnd = aStart + aLen
+        if (aEnd != raw.length) return null
+        return raw.substring(tStart, tEnd) to raw.substring(aStart, aEnd)
     }
 
     private fun formatBoundedEditionGroupId(normTitle: String, normAuthor: String): String {
