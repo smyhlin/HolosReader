@@ -702,6 +702,9 @@ class LocalAudiobookPlaybackController internal constructor(
         var failureMessage: String? = null
         val resumed = synchronized(lock) {
             if (!playingFlag.get() || !pausedFlag.get()) return@synchronized false
+            if (sleepDeadlineElapsedMs > 0L && elapsedRealtimeMs() >= sleepDeadlineElapsedMs) {
+                sleepDeadlineElapsedMs = 0L
+            }
             val mp = player
             if (mp != null && isPrepared) {
                 hasAudioFocus = true
