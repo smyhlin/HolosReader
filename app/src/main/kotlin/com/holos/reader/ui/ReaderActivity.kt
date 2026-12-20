@@ -3969,18 +3969,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     ParsedChapter(currentBlocks, currentAnchorToBlock),
                     targetIdx,
                 )
+                val originChapterSame = chapterIndex
+                val originLoadGenSame = chapterLoadGen.get()
                 var jumpedToNote = false
                 UiTheme.dialogBuilder(this, prefs.effectiveReaderTheme)
                     .setTitle(tr("Примітка", "Footnote"))
                     .setMessage(noteText)
                     .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
+                        if (isFinishing || isDestroyed || chapterLoadGen.get() != originLoadGenSame || chapterIndex != originChapterSame) {
+                            return@setPositiveButton
+                        }
                         jumpedToNote = true
                         footnoteReturnBlockIndex = sourceBlockPosition
                         navigateWithHistory(
-                            targetChapter = chapterIndex,
+                            targetChapter = originChapterSame,
                             targetBlock = targetIdx,
                             targetFragment = resolved.fragment,
-                            origin = chapterIndex to sourceBlockPosition,
+                            origin = originChapterSame to sourceBlockPosition,
                             offerReturnChip = true,
                         )
                         jumpToBlockWithPulse(targetIdx)
@@ -4027,6 +4032,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         .setTitle(tr("Примітка", "Footnote"))
                         .setMessage(noteText)
                         .setPositiveButton(tr("Перейти до примітки", "Jump to note")) { _, _ ->
+                            if (isFinishing || isDestroyed || chapterLoadGen.get() != originLoadGen || chapterIndex != originChapter) {
+                                return@setPositiveButton
+                            }
                             jumpedToNote = true
                             navigateWithHistory(
                                 targetChapter = resolved.spineIndex,

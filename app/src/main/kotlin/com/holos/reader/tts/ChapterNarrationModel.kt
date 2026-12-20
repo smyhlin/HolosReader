@@ -139,6 +139,7 @@ object ExplicitStartEligibility {
         val baseSpokenIds = NarrationPlan.spokenBlockIds(blocks)
         val startBlock = blocks.getOrNull(startIdx)
         val isExplicitExcludedNote = startBlock != null &&
+            startBlock.type == com.holos.reader.epub.BlockType.FOOTNOTE &&
             startBlock.isSpeakable &&
             startBlock.index !in baseSpokenIds
         if (isExplicitExcludedNote) {
