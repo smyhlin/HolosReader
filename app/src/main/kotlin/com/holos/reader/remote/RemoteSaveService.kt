@@ -268,8 +268,10 @@ class RemoteSaveService : Service() {
             foregroundReady = false
             stopForeground(STOP_FOREGROUND_REMOVE)
         }
-        if (finished != null && !finished.presentedByUi) {
+        if (finished != null && !finished.presentedByUi && !finished.suppressed) {
             postNotification(RESULT_NOTIFICATION_ID, finished.status)
+        } else if (finished?.suppressed == true) {
+            notifications.cancel(RESULT_NOTIFICATION_ID)
         }
         if (ownedRun == null && pendingRun == null) {
             stopSelf(lastStartId)
@@ -292,8 +294,10 @@ class RemoteSaveService : Service() {
         val finished = run?.let { coordinator.timeoutActive(it.handle.operationId, timeoutMessage) }
         if (finished != null) thread?.interrupt()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        if (finished != null && !finished.presentedByUi) {
+        if (finished != null && !finished.presentedByUi && !finished.suppressed) {
             postNotification(RESULT_NOTIFICATION_ID, finished.status)
+        } else if (finished?.suppressed == true) {
+            notifications.cancel(RESULT_NOTIFICATION_ID)
         }
         stopSelf()
     }
@@ -456,6 +460,30 @@ class RemoteSaveService : Service() {
             }
             return handle.operationId
         }
+
+        /**
+         * Serializes book deletion against in-flight Save Audio final publication per book (#803).
+         * Cancels/suppresses matching active saves and clears stale notifications after DB deletion commits.
+         */
+        internal fun <T> withBooksDeleted(
+            bookIds: Collection<String>,
+            action: (markDeleted: () -> Unit) -> T,
+        ): T = coordinator.withBooksDeleted(
+            bookIds = bookIds,
+            onInvalidated = { inv ->
+                val activeService = service
+                val handle = inv.cancelledHandle
+                val manager = application?.getSystemService(NotificationManager::class.java)
+                if (handle != null && activeService?.ownedRun?.handle === handle) {
+                    activeService.workerThread?.interrupt()
+                    manager?.cancel(NOTIFICATION_ID)
+                }
+                if (inv.clearedStatus != null) {
+                    manager?.cancel(RESULT_NOTIFICATION_ID)
+                }
+            },
+            action = action,
+        )
 
         /** Cancels the active remote save only if [expectedOperationId] matches the running operation. */
         internal fun cancelActive(expectedOperationId: String): Boolean {
