@@ -653,6 +653,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         pendingNarrationExportKey = savedInstanceState?.getString(STATE_PENDING_NARRATION_EXPORT_KEY)
+        pendingLocalVoiceImportTarget = savedInstanceState?.getString(STATE_PENDING_LOCAL_VOICE_IMPORT_TARGET)
         buildUi()
         savedInstanceState?.getString(STATE_PENDING_PRIVATE_VOICE_PICKER)?.let {
             if (::audioSheet.isInitialized) audioSheet.restorePendingPrivateVoicePickerState(it)
@@ -962,6 +963,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
         pendingNarrationExportKey?.let {
             outState.putString(STATE_PENDING_NARRATION_EXPORT_KEY, it)
+        }
+        pendingLocalVoiceImportTarget?.let {
+            outState.putString(STATE_PENDING_LOCAL_VOICE_IMPORT_TARGET, it)
         }
     }
 
@@ -1487,7 +1491,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     controller.stop()
                 }
             }
-            override fun onImportCustomVoice() {
+            override fun onImportCustomVoice(model: com.holos.reader.tts.TtsModelId, adaptive: Boolean, role: com.holos.reader.tts.VoiceRole) {
+                pendingLocalVoiceImportTarget = "${model.id}|$adaptive|${role.name}"
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
@@ -5928,6 +5933,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private var pendingNarrationExport: com.holos.reader.tts.NarrationExporter.ExportRequest? = null
     private var pendingNarrationExportKey: String? = null
+    private var pendingLocalVoiceImportTarget: String? = null
     private var activeNarrationExportCancel: java.util.concurrent.atomic.AtomicBoolean? = null
 
     private fun pendingNarrationExportStore(): com.holos.reader.tts.NarrationExportCoordinator.PendingExportStore =
@@ -6420,7 +6426,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             audioSheet.onPrivateVoiceSample(data?.data.takeIf { resultCode == RESULT_OK })
             return
         }
-        if (requestCode == REQ_IMPORT_VOICE && resultCode == RESULT_OK && data?.data != null) {
+        if (requestCode == REQ_IMPORT_VOICE) {
+            val encodedTarget = pendingLocalVoiceImportTarget
+            pendingLocalVoiceImportTarget = null
+            if (resultCode != RESULT_OK || data?.data == null) return
             val uri = data.data!!
             bgExecutor.execute {
                 try {
@@ -6436,7 +6445,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         bytes,
                         sourceName = displayName ?: uri.lastPathSegment,
                     )
-                    prefs.selectedVoice = CustomVoiceLoader.canonicalVoiceId(savedFile)
+                    val voiceId = CustomVoiceLoader.canonicalVoiceId(savedFile)
+                    val parts = encodedTarget?.split("|")
+                    if (parts != null && parts.size == 3) {
+                        val targetModel = com.holos.reader.tts.TtsModelId.fromId(parts[0])
+                        val wasAdaptive = parts[1].toBooleanStrictOrNull() == true
+                        val targetRole = runCatching { com.holos.reader.tts.VoiceRole.valueOf(parts[2]) }.getOrNull()
+                        if (wasAdaptive && targetRole != null) {
+                            prefs.assignRoleVoice(targetRole, targetModel, voiceId)
+                        } else if (!wasAdaptive) {
+                            prefs.assignNarratorVoice(targetModel, voiceId)
+                        }
+                    }
                     runOnUiThread {
                         Toast.makeText(this, tr("Голос «$name» імпортовано!", "Voice \"$name\" imported!"), Toast.LENGTH_LONG).show()
                         audioSheet.applyPalette()
@@ -7918,6 +7938,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         private const val STATE_SHOW_RETURN_CHIP = "state_show_return_chip"
         private const val STATE_PENDING_PRIVATE_VOICE_PICKER = "state_pending_private_voice_picker"
         private const val STATE_PENDING_NARRATION_EXPORT_KEY = "state_pending_narration_export_key"
+        private const val STATE_PENDING_LOCAL_VOICE_IMPORT_TARGET = "state_pending_local_voice_import_target"
         private const val REQ_POST_NOTIF = 9102
         private const val REQ_IMPORT_VOICE = 2001
         private const val REQ_PRIVATE_VOICE_SAMPLE = 2002

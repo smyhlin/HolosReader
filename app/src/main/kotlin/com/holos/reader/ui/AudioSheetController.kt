@@ -118,7 +118,7 @@ class AudioSheetController(
         fun onSeekBlock(blockIndex: Int)
         fun onJumpChapter(delta: Int)
         fun onVoiceSelected(voice: String)
-        fun onImportCustomVoice()
+        fun onImportCustomVoice(model: TtsModelId, adaptive: Boolean, role: VoiceRole)
         fun onPickPrivateVoiceSample()
         fun onSpeedCycle()
         fun onSpeedChanged(speed: Float)
@@ -599,7 +599,8 @@ class AudioSheetController(
             val narrationControl = remote?.let(server::narrationControlFor)
             val preparedConflict = emotion?.paragraphPacing == false && requestedControl != null
             val narrationControlsBlocked = preparedConflict || requestedControl != narrationControl
-            if (adaptiveBlocked || flashBlocked || emotionBlocked || contextualStressBlocked || narrationControlsBlocked) {
+            val privateCachePlan = if (privateVoiceBlocked) remote?.let(server::privateCacheSelection)?.plan else null
+            if ((adaptiveBlocked && privateCachePlan == null) || flashBlocked || emotionBlocked || contextualStressBlocked || narrationControlsBlocked) {
                 offlineLookup.invalidate()
                 applyPriorOfflineUi(null)
                 offlineSubTv.text = when {
@@ -614,6 +615,7 @@ class AudioSheetController(
                 offlineBadgeTv.setTextColor(UiTheme.readerPalette(prefs).secondaryText)
                 return
             }
+            val effectiveOfflineAdaptivePlan = adaptivePlan ?: privateCachePlan
             val chapterDigest = if (remote == null) AudioCacheRecipe.chapterContentDigest(blocks) else ""
             val wavFile = if (remote == null) getChapterWavFile(blocks) else null
             val bookId = callbacks.getBookId()
@@ -626,7 +628,7 @@ class AudioSheetController(
             } else null
             val legacyAdaptiveFp = if (remote != null && flashSr == null) server.legacyAdaptiveFingerprint(remote) else null
             val legacyFlashSrKey = if (remote != null && flashSr?.combinedPlan != null) server.legacyFlashSrCacheKey(remote) else null
-            val cacheKey = "$bookId:$chapter:$chapterDigest:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${adaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${flashSr?.cacheKey}:$legacyFlashSrKey:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
+            val cacheKey = "$bookId:$chapter:$chapterDigest:${wavFile?.name}:${wavFile?.lastModified()}:${remote?.origin?.address}:$primary:${singleVoiceProfile?.voiceId}:${singleVoiceProfile?.recipe}:${singleVoiceProfile?.sampleRate}:${effectiveOfflineAdaptivePlan?.cacheFingerprint}:$legacyAdaptiveFp:${privateCachePlan != null}:${flashSr?.cacheKey}:$legacyFlashSrKey:${emotion?.recipe}:${emotion?.voices}:${contextualStress?.encode()}:${narrationControl?.cacheKey()}:$pronunciation:$renderSpeed:${System.identityHashCode(blocks)}"
             val lookupGen = offlineLookup.beginLookup(cacheKey)
             if (lookupGen != null) {
                 applyPriorOfflineUi(null)
@@ -642,7 +644,7 @@ class AudioSheetController(
                                 contextualPronunciationRevision(revision, contextualStress)).find() != null
                         } else {
                             val resolution = ReaderChapterCache(directory, bookId, chapter, remote.origin, renderSpeed, blocks,
-                                adaptivePlan.takeIf { flashSr == null }, flashSr,
+                                effectiveOfflineAdaptivePlan.takeIf { flashSr == null }, flashSr,
                                 contextualPronunciationRevision(revision, contextualStress),
                                 emotionPacing = emotion?.takeIf { it.paragraphPacing },
                                 legacyAdaptiveFingerprint = legacyAdaptiveFp,
@@ -824,7 +826,7 @@ class AudioSheetController(
         adaptiveRolesRow.visibility = if (enabled) View.VISIBLE else View.GONE
 
         val remoteMultiModel = remotePlan != null && remotePlan.voiceIds.map(::serverVoiceModel).distinct().size > 1
-        val downloaded = if (remote == null) HolosModelManager.downloadedModels(activity) else emptyList()
+        val downloaded = if (remote == null) AdaptiveVoicePlan.playableLocalModels(activity, prefs) else emptyList()
         val defaultModel = if (remote == null) pickerDefaultModel(downloaded) else TtsModelId.HOLOS_FP32
         val available = if (remote == null) {
             HolosEngineHolder.peekVoicesOrEmpty(defaultModel)
@@ -1566,7 +1568,8 @@ class AudioSheetController(
                 setOnClickListener {
                     editingRole = role
                     stopPreview()
-                    pickerModel = prefs.roleModel(role)
+                    val remoteActive = ReaderServerSettings(activity).forNarration() != null
+                    pickerModel = if (remoteActive) null else prefs.roleModel(role)
                     styleAdaptiveCard(UiTheme.readerPalette(prefs))
                     renderVoiceList()
                 }
@@ -1996,11 +1999,23 @@ class AudioSheetController(
     }
 
     private val privateVoiceUi by lazy {
-        ReaderPrivateVoiceUi(activity, prefs, callbacks::onPickPrivateVoiceSample) {
+        ReaderPrivateVoiceUi(activity, prefs, callbacks::onPickPrivateVoiceSample) { enrolledVoiceId ->
             refreshServerControls()
+            if (enrolledVoiceId != null && voiceFilter != "ALL") {
+                voiceFilter = "ALL"
+                styleVoiceFilterTabs(UiTheme.readerPalette(prefs))
+            }
             if (voicePage.visibility == View.VISIBLE) {
                 styleAdaptiveCard(UiTheme.readerPalette(prefs))
                 renderVoiceList()
+                if (enrolledVoiceId != null) {
+                    val row = previewRowViews[enrolledVoiceId]?.first
+                    row?.post {
+                        row.requestFocus()
+                        row.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+                        row.announceForAccessibility(privateVoiceName(enrolledVoiceId))
+                    }
+                }
             }
         }
     }
@@ -2027,7 +2042,7 @@ class AudioSheetController(
         val remotePlan = remote?.let(server::remoteVoicePlan)
         val remoteVoices = remoteCatalog?.voices?.map { it.id }.orEmpty()
             .ifEmpty { listOfNotNull(overview?.voice?.name) }
-        val downloaded = if (remote == null) HolosModelManager.downloadedModels(activity)
+        val downloaded = if (remote == null) AdaptiveVoicePlan.playableLocalModels(activity, prefs)
             else remoteVoices.map(::serverVoiceModel).distinct()
         val defaultModel = if (remote == null) pickerDefaultModel(downloaded)
             else serverVoiceModel(remotePlan?.voiceIds?.get(editingRole.ordinal) ?: overview?.voice?.name)
@@ -2069,7 +2084,7 @@ class AudioSheetController(
             setTextColor(p.accentBlue)
             background = UiTheme.rounded(p.cardBg, d(12).toFloat(), p.accentBlue, 2)
             setPadding(d(12), d(10), d(12), d(10))
-            setOnClickListener { callbacks.onImportCustomVoice() }
+            setOnClickListener { callbacks.onImportCustomVoice(pickerModel ?: pickerDefaultModel(AdaptiveVoicePlan.playableLocalModels(activity, prefs)), prefs.adaptiveVoicesEnabled, editingRole) }
         }
         val supportsCustom = remote == null && TtsModelCatalog.byId(model).supportsCustomVoices
         if (supportsCustom) {
