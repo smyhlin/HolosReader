@@ -442,4 +442,116 @@ class ReaderAdaptiveVoiceTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun r751_twoPresetAdaptiveDefaultsStayPublicWithZeroOneOrMultiplePrivateEnrollments() {
+        val privateA = "holos-private-0000000000000000000000000000000a"
+        val privateB = "holos-private-0000000000000000000000000000000b"
+        val baseIds = listOf("holos-uk", "holos-uk-speaker43")
+        val block = ReaderBlock(0, BlockType.PARAGRAPH, "[СИСТЕМА] Навичку відкрито.")
+
+        for (enrollments in listOf(emptyList(), listOf(privateA), listOf(privateA, privateB))) {
+            val allIds = baseIds + enrollments
+            val liveMap = allIds.associateWith { ReaderVoice(it, "live-$it", "cpu", 24000, true) }
+            val offlineMap = allIds.associateWith { ReaderVoice(it, "save-$it", "cpu", 24000, true) }
+            val enrolledCatalog = ReaderAdaptiveCatalog(liveMap, offlineMap, "adaptive-save-r751")
+            val choices = checkNotNull(enrolledCatalog.choices())
+            val sortedGroup = choices.voices.map { it.id }
+
+            // Confirm private IDs actually sort ahead of public presets in the real catalog.
+            if (enrollments.isNotEmpty()) {
+                assertTrue(isPrivateServerVoice(sortedGroup.first()))
+            }
+
+            val selected = checkNotNull(
+                com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices("holos-uk", sortedGroup),
+            )
+            assertEquals(listOf("holos-uk", "holos-uk-speaker43", "holos-uk-speaker43"), selected)
+
+            val plan = checkNotNull(choices.plan(selected))
+            assertEquals(listOf("holos-uk-speaker43"), plan.segments(block.text, 2000, offline = false) { it }.map { it.voice })
+            assertEquals(listOf("holos-uk-speaker43"), plan.segments(block.text, 2000, offline = true) { it }.map { it.voice })
+
+            val job = ReaderChapterJob(
+                chapterIndex = 1,
+                blocks = listOf(block),
+                speed = 1.0f,
+                capabilities = caps.copy(adaptive = enrolledCatalog),
+                offline = offline,
+                adaptivePlan = plan,
+            ) { it }
+            val wire = job.body.decodeToString()
+            assertTrue(wire.contains(""""voice":"holos-uk-speaker43""""))
+            assertFalse(wire.contains("holos-private-"))
+
+            // Also verify toggling on from null narrator selects public defaults.
+            assertEquals(
+                listOf("holos-uk", "holos-uk-speaker43", "holos-uk-speaker43"),
+                com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices(null, sortedGroup),
+            )
+        }
+    }
+
+    @Test
+    fun r751_explicitPrivateNarratorAndManualAssignmentsArePreserved() {
+        val privateA = "holos-private-11111111111111111111111111111111"
+        val privateB = "holos-private-22222222222222222222222222222222"
+        val allIds = listOf(privateA, privateB, "holos-uk", "holos-uk-speaker43")
+        val enrolledCatalog = ReaderAdaptiveCatalog(
+            allIds.associateWith { ReaderVoice(it, "live-$it", "cpu", 24000, true) },
+            allIds.associateWith { ReaderVoice(it, "save-$it", "cpu", 24000, true) },
+            "adaptive-save-r751-manual",
+        )
+        val choices = checkNotNull(enrolledCatalog.choices())
+        val sortedGroup = choices.voices.map { it.id }
+
+        // Explicit private narrator stays selected, while System and Dialogue stay public.
+        assertEquals(
+            listOf(privateA, "holos-uk", "holos-uk-speaker43"),
+            com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices(privateA, sortedGroup),
+        )
+        // Explicit private narrator with a single public preset reuses that public preset.
+        assertEquals(
+            listOf(privateA, "holos-uk", "holos-uk"),
+            com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices(privateA, listOf(privateA, "holos-uk")),
+        )
+
+        // Full 4-preset public catalog + private enrollment picks speaker78 and speaker3.
+        assertEquals(
+            listOf("holos-uk", "holos-uk-speaker78", "holos-uk-speaker3"),
+            com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices(
+                null,
+                listOf(privateA, "holos-uk-speaker0", "holos-uk", "holos-uk-speaker3", "holos-uk-speaker78"),
+            ),
+        )
+
+        // Explicit manual assignment of private voice to System still routes in Play and Save.
+        val manualPlan = checkNotNull(choices.plan(listOf("holos-uk", privateA, "holos-uk-speaker43")))
+        val block = ReaderBlock(0, BlockType.PARAGRAPH, "[СИСТЕМА] Навичку відкрито.")
+        assertEquals(listOf(privateA), manualPlan.segments(block.text, 2000, offline = false) { it }.map { it.voice })
+        assertEquals(listOf(privateA), manualPlan.segments(block.text, 2000, offline = true) { it }.map { it.voice })
+        val job = ReaderChapterJob(
+            chapterIndex = 1,
+            blocks = listOf(block),
+            speed = 1.0f,
+            capabilities = caps.copy(adaptive = enrolledCatalog),
+            offline = offline,
+            adaptivePlan = manualPlan,
+        ) { it }
+        assertTrue(job.body.decodeToString().contains(""""voice":"$privateA""""))
+    }
+
+    @Test
+    fun r751_returnsNullWhenAutomaticSelectionWouldRequireUnchosenPrivateVoice() {
+        val privateA = "holos-private-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val privateB = "holos-private-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        // Only 1 public voice + 1 private voice: toggling from public narrator or null must prompt.
+        assertNull(com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices("holos-uk", listOf(privateA, "holos-uk")))
+        assertNull(com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices(null, listOf(privateA, "holos-uk")))
+
+        // Private-only catalog: neither null nor explicit private narrator can auto-pick an unchosen private role.
+        assertNull(com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices(null, listOf(privateA, privateB)))
+        assertNull(com.holos.reader.ui.selectDefaultRemoteAdaptiveVoices(privateA, listOf(privateA, privateB)))
+    }
 }
