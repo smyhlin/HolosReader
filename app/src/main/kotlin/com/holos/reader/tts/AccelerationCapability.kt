@@ -221,6 +221,14 @@ internal object AccelerationCapability {
     internal const val SUPERTONIC_PROBE_UNTESTED_EN =
         "Probe cannot benchmark Supertonic 3 synthesis yet; this backend remains selectable."
 
+    private val BACKEND_PRIORITY = mapOf(
+        HolosEngineHolder.EP_LITERT to 0,
+        HolosEngineHolder.EP_QNN to 1,
+        HolosEngineHolder.EP_NNAPI to 2,
+        HolosEngineHolder.EP_XNNPACK to 3,
+        HolosEngineHolder.EP_CPU to 4,
+    )
+
     internal fun untestedSupertonicEntry(epKey: String, detailLabel: String): AccelBackendBenchmark =
         AccelBackendBenchmark(
             epKey = epKey,
@@ -250,9 +258,16 @@ internal object AccelerationCapability {
     internal fun isBackendDisabledByProbe(entry: AccelBackendBenchmark?): Boolean =
         entry != null && (entry.status == AccelBackendStatus.FALLBACK || entry.status == AccelBackendStatus.UNSUPPORTED)
 
+    /**
+     * Picks the ONNX backend that Auto will actually request for local playback:
+     * excludes LiteRT (separate model choice), excludes unmeasured/legacy placeholder reports,
+     * and chooses the strictly lowest positive RTF (deterministic priority only on exact ties).
+     */
     internal fun pickBestAutoOnnxBackend(report: AccelProbeReport?): AccelBackendBenchmark? {
         if (report == null || report.isLegacySupertonicPlaceholder()) return null
-        return pickBestBackend(report.entries.filter { it.epKey != HolosEngineHolder.EP_LITERT })
+        return report.entries
+            .filter { it.epKey != HolosEngineHolder.EP_LITERT && it.status == AccelBackendStatus.SUPPORTED && it.rtf > 0.0 }
+            .minWithOrNull(compareBy<AccelBackendBenchmark>({ it.rtf }, { BACKEND_PRIORITY[it.epKey] ?: 99 }))
     }
 
     internal fun formatProbeSummary(report: AccelProbeReport, english: Boolean): String {
@@ -293,12 +308,23 @@ internal object AccelerationCapability {
                 }
             }
         }
+        val autoEntry = pickBestAutoOnnxBackend(report)
         return buildString {
             append(report.socSummary).append("\n\n")
             append(lines).append("\n\n")
             when {
+                autoEntry != null && report.recommendedEp.isNotBlank() && report.recommendedEp != autoEntry.epKey -> {
+                    append(tr("Найшвидший загалом: ${report.recommendedLabel}", "Fastest overall: ${report.recommendedLabel}"))
+                    append('\n')
+                    append(tr("Авто → ${autoEntry.detailLabel}", "Auto → ${autoEntry.detailLabel}"))
+                }
+                autoEntry != null -> {
+                    append(tr("Авто → ${autoEntry.detailLabel}", "Auto → ${autoEntry.detailLabel}"))
+                }
                 report.recommendedEp.isNotBlank() -> {
-                    append(tr("Авто → ${report.recommendedLabel}", "Auto → ${report.recommendedLabel}"))
+                    append(tr("Найшвидший загалом: ${report.recommendedLabel}", "Fastest overall: ${report.recommendedLabel}"))
+                    append('\n')
+                    append(tr("Авто: без змін", "Auto: unchanged"))
                 }
                 report.hasUntestedEntries -> {
                     val note = report.entries
@@ -567,14 +593,7 @@ internal object AccelerationCapability {
         if (supported.isEmpty()) return null
         val fastest = supported.minBy { it.rtf }
         val nearTies = supported.filter { it.rtf <= fastest.rtf * 1.03 }
-        val priority = mapOf(
-            HolosEngineHolder.EP_LITERT to 0,
-            HolosEngineHolder.EP_QNN to 1,
-            HolosEngineHolder.EP_NNAPI to 2,
-            HolosEngineHolder.EP_XNNPACK to 3,
-            HolosEngineHolder.EP_CPU to 4,
-        )
-        return nearTies.minBy { priority[it.epKey] ?: 99 }
+        return nearTies.minBy { BACKEND_PRIORITY[it.epKey] ?: 99 }
     }
 
     internal fun hasOpenClLibrary(): Boolean {

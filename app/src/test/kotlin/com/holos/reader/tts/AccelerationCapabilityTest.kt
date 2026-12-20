@@ -470,4 +470,148 @@ class AccelerationCapabilityTest {
         assertEquals("", parsed.recommendedLabel)
         assertEquals(AccelBackendStatus.UNTESTED, parsed.entryFor(HolosEngineHolder.EP_CPU)?.status)
     }
+
+    @Test
+    fun probeResultsAndAutoSelectionAgreeForBothIssue701TablesAndReload() {
+        val fp = "holos_int8|TestDevice|sdk34|th4|lrttrue|qnnfalse"
+
+        fun reportFor(cpuRtf: Double, xnnRtf: Double, liteRtRtf: Double): AccelProbeReport =
+            AccelerationCapability.buildProbeReport(
+                fingerprint = fp,
+                timestampMs = 1734300000000L,
+                socSummary = "Qualcomm / SM8650 / qcom",
+                entries = listOf(
+                    AccelBackendBenchmark(HolosEngineHolder.EP_CPU, "CPU (4 th)", AccelBackendStatus.SUPPORTED, 300L, (cpuRtf * 2500).toLong(), 2500L, cpuRtf),
+                    AccelBackendBenchmark(HolosEngineHolder.EP_XNNPACK, "XNNPACK (NEON SIMD)", AccelBackendStatus.SUPPORTED, 300L, (xnnRtf * 2500).toLong(), 2500L, xnnRtf),
+                    AccelBackendBenchmark(HolosEngineHolder.EP_LITERT, "LiteRT GPU", AccelBackendStatus.SUPPORTED, 900L, (liteRtRtf * 2500).toLong(), 2500L, liteRtRtf),
+                ),
+            )
+
+        // Table 1: CPU 0.100, XNNPACK 0.103, LiteRT 0.080 -> Overall LiteRT, Auto -> CPU
+        val t1Before = reportFor(0.100, 0.103, 0.080)
+        val t1After = HolosEngineHolder.filterLoadedProbeReport(AccelProbeReport.fromJson(t1Before.toJson()), fp)!!
+        for (r in listOf(t1Before, t1After)) {
+            assertEquals(HolosEngineHolder.EP_LITERT, r.recommendedEp)
+            assertEquals(HolosEngineHolder.EP_CPU, AccelerationCapability.pickBestAutoOnnxBackend(r)?.epKey)
+            val resolved = HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, r)
+            assertEquals(HolosEngineHolder.EP_CPU, resolved)
+            assertEquals(listOf(HolosEngineHolder.EP_CPU), HolosEngineHolder.candidateOrderFor(resolved))
+            // Explicit LiteRT choice stays LiteRT.
+            assertEquals(HolosEngineHolder.EP_LITERT, HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_LITERT, r))
+            val en = AccelerationCapability.formatProbeSummary(r, english = true)
+            val uk = AccelerationCapability.formatProbeSummary(r, english = false)
+            assertTrue("EN missing overall winner: $en", en.contains("Fastest overall: LiteRT GPU"))
+            assertTrue("EN missing Auto -> CPU: $en", en.contains("Auto → CPU (4 th)"))
+            assertFalse("EN must not claim Auto -> LiteRT: $en", en.contains("Auto → LiteRT"))
+            assertTrue("UK missing overall winner: $uk", uk.contains("Найшвидший загалом: LiteRT GPU"))
+            assertTrue("UK missing Авто -> CPU: $uk", uk.contains("Авто → CPU (4 th)"))
+            assertFalse("UK must not claim Авто -> LiteRT: $uk", uk.contains("Авто → LiteRT"))
+        }
+
+        // Table 2: CPU 0.100, XNNPACK 0.101, LiteRT 0.200 -> Overall XNNPACK (3% rule), Auto -> CPU (strict lowest ONNX RTF)
+        val t2Before = reportFor(0.100, 0.101, 0.200)
+        val t2After = HolosEngineHolder.filterLoadedProbeReport(AccelProbeReport.fromJson(t2Before.toJson()), fp)!!
+        for (r in listOf(t2Before, t2After)) {
+            assertEquals(HolosEngineHolder.EP_XNNPACK, r.recommendedEp)
+            assertEquals(HolosEngineHolder.EP_CPU, AccelerationCapability.pickBestAutoOnnxBackend(r)?.epKey)
+            val resolved = HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, r)
+            assertEquals(HolosEngineHolder.EP_CPU, resolved)
+            assertEquals(listOf(HolosEngineHolder.EP_CPU), HolosEngineHolder.candidateOrderFor(resolved))
+            val en = AccelerationCapability.formatProbeSummary(r, english = true)
+            val uk = AccelerationCapability.formatProbeSummary(r, english = false)
+            assertTrue("EN missing overall winner: $en", en.contains("Fastest overall: XNNPACK (NEON SIMD)"))
+            assertTrue("EN missing Auto -> CPU: $en", en.contains("Auto → CPU (4 th)"))
+            assertFalse("EN must not claim Auto -> XNNPACK: $en", en.contains("Auto → XNNPACK"))
+            assertTrue("UK missing overall winner: $uk", uk.contains("Найшвидший загалом: XNNPACK (NEON SIMD)"))
+            assertTrue("UK missing Авто -> CPU: $uk", uk.contains("Авто → CPU (4 th)"))
+            assertFalse("UK must not claim Авто -> XNNPACK: $uk", uk.contains("Авто → XNNPACK"))
+        }
+
+        // Exact tie: CPU 0.100, XNNPACK 0.100, LiteRT 0.200 -> deterministic priority picks XNNPACK regardless of order
+        val tieBefore = reportFor(0.100, 0.100, 0.200)
+        val tieReversed = tieBefore.copy(entries = tieBefore.entries.reversed())
+        val tieAfter = HolosEngineHolder.filterLoadedProbeReport(AccelProbeReport.fromJson(tieBefore.toJson()), fp)!!
+        for (r in listOf(tieBefore, tieReversed, tieAfter)) {
+            assertEquals(HolosEngineHolder.EP_XNNPACK, AccelerationCapability.pickBestAutoOnnxBackend(r)?.epKey)
+            assertEquals(HolosEngineHolder.EP_XNNPACK, HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, r))
+        }
+
+        // Clear ONNX winner: CPU 0.100, XNNPACK 0.070, LiteRT 0.200 -> both overall & Auto pick XNNPACK
+        val clearBefore = reportFor(0.100, 0.070, 0.200)
+        val clearAfter = HolosEngineHolder.filterLoadedProbeReport(AccelProbeReport.fromJson(clearBefore.toJson()), fp)!!
+        for (r in listOf(clearBefore, clearAfter)) {
+            assertEquals(HolosEngineHolder.EP_XNNPACK, r.recommendedEp)
+            assertEquals(HolosEngineHolder.EP_XNNPACK, AccelerationCapability.pickBestAutoOnnxBackend(r)?.epKey)
+            assertEquals(
+                listOf(HolosEngineHolder.EP_XNNPACK, HolosEngineHolder.EP_CPU),
+                HolosEngineHolder.candidateOrderFor(HolosEngineHolder.resolveAutoAccelerator(HolosEngineHolder.EP_AUTO, r)),
+            )
+            val en = AccelerationCapability.formatProbeSummary(r, english = true)
+            assertTrue(en.contains("Auto → XNNPACK (NEON SIMD)"))
+            assertFalse("No redundant overall line when Auto matches overall: $en", en.contains("Fastest overall:"))
+        }
+    }
+
+    @Test
+    fun describeEffectiveAcceleratorReportsInitializationFallbackSeparatelyForAuto() {
+        // Auto picked XNNPACK, XNNPACK failed init, fell back to CPU
+        val (autoXnnLabel, autoXnnNotice) = HolosEngineHolder.describeEffectiveAccelerator(
+            wantAccel = HolosEngineHolder.EP_AUTO,
+            resolvedAccel = HolosEngineHolder.EP_XNNPACK,
+            effectiveEp = HolosEngineHolder.EP_CPU,
+            threads = 4,
+        )
+        assertEquals("CPU (XNNPACK fallback) · Auto", autoXnnLabel)
+        assertEquals("XNNPACK → CPU", autoXnnNotice)
+
+        // Auto picked QNN, QNN failed init, fell back to XNNPACK
+        val (autoQnnLabel, autoQnnNotice) = HolosEngineHolder.describeEffectiveAccelerator(
+            wantAccel = HolosEngineHolder.EP_AUTO,
+            resolvedAccel = HolosEngineHolder.EP_QNN,
+            effectiveEp = HolosEngineHolder.EP_XNNPACK,
+            threads = 4,
+        )
+        assertEquals("XNNPACK (QNN fallback) · Auto", autoQnnLabel)
+        assertEquals("QNN → XNNPACK", autoQnnNotice)
+
+        // Auto picked NNAPI, NNAPI failed init, fell back to CPU
+        val (autoNnapiLabel, autoNnapiNotice) = HolosEngineHolder.describeEffectiveAccelerator(
+            wantAccel = HolosEngineHolder.EP_AUTO,
+            resolvedAccel = HolosEngineHolder.EP_NNAPI,
+            effectiveEp = HolosEngineHolder.EP_CPU,
+            threads = 4,
+        )
+        assertEquals("CPU (NNAPI fallback) · Auto", autoNnapiLabel)
+        assertEquals("NNAPI → CPU", autoNnapiNotice)
+
+        // Unprobed Auto tries [XNNPACK, CPU]; if XNNPACK fails, report fallback honestly
+        val (unprobedLabel, unprobedNotice) = HolosEngineHolder.describeEffectiveAccelerator(
+            wantAccel = HolosEngineHolder.EP_AUTO,
+            resolvedAccel = HolosEngineHolder.EP_AUTO,
+            effectiveEp = HolosEngineHolder.EP_CPU,
+            threads = 4,
+        )
+        assertEquals("CPU (XNNPACK fallback) · Auto", unprobedLabel)
+        assertEquals("XNNPACK → CPU", unprobedNotice)
+
+        // Auto picked CPU directly (no fallback!)
+        val (cpuDirectLabel, cpuDirectNotice) = HolosEngineHolder.describeEffectiveAccelerator(
+            wantAccel = HolosEngineHolder.EP_AUTO,
+            resolvedAccel = HolosEngineHolder.EP_CPU,
+            effectiveEp = HolosEngineHolder.EP_CPU,
+            threads = 4,
+        )
+        assertEquals("CPU (4 th) · Auto", cpuDirectLabel)
+        assertNull(cpuDirectNotice)
+
+        // Explicit LiteRT fallback
+        val (liteRtLabel, liteRtNotice) = HolosEngineHolder.describeEffectiveAccelerator(
+            wantAccel = HolosEngineHolder.EP_LITERT,
+            resolvedAccel = HolosEngineHolder.EP_LITERT,
+            effectiveEp = HolosEngineHolder.EP_XNNPACK,
+            threads = 4,
+        )
+        assertEquals("XNNPACK (LiteRT fallback)", liteRtLabel)
+        assertEquals("LiteRT → XNNPACK", liteRtNotice)
+    }
 }

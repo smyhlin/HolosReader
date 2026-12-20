@@ -2160,11 +2160,24 @@ class ReaderSettingsActivity : Activity() {
                 actionRow(
                     label = tr("Тест рушіїв (Probe)", "Benchmark engines (Probe)"),
                     subtitle = when {
+                        probedReport != null && probedReport.recommendedEp.isNotBlank() && bestOnnxEntry != null && probedReport.recommendedEp != bestOnnxEntry.epKey -> {
+                            val win = probedReport.entryFor(probedReport.recommendedEp)
+                            tr(
+                                "Загалом: ${probedReport.recommendedLabel}${formatRtfBadge(win)} · Авто → ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
+                                "Overall: ${probedReport.recommendedLabel}${formatRtfBadge(win)} · Auto → ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
+                            )
+                        }
+                        probedReport != null && bestOnnxEntry != null -> {
+                            tr(
+                                "Найкращий: ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
+                                "Best: ${bestOnnxEntry.detailLabel}${formatRtfBadge(bestOnnxEntry)}",
+                            )
+                        }
                         probedReport != null && probedReport.recommendedEp.isNotBlank() -> {
                             val win = probedReport.entryFor(probedReport.recommendedEp)
                             tr(
-                                "Найкращий: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
-                                "Best: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
+                                "Найкращий загалом: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
+                                "Best overall: ${probedReport.recommendedLabel}${formatRtfBadge(win)}",
                             )
                         }
                         hasUntestedEntries -> tr(
