@@ -880,6 +880,9 @@ internal class ReaderChapterRender(
                     throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
                 }
             }
+            // R667: Validate the approved offline recipe/voice/rate before substituting any mixed Opus transport.
+            cache.flashSr?.verify(capabilities, offline = true)
+            cache.adaptivePlan?.verify(capabilities, offline = true)
             val cost = isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
                 ?: networkCost()
             val effectivePlan = resolveOfflineAdaptivePlanForTransport(
