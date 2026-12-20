@@ -47,7 +47,11 @@ object ModelSelectorDialog {
 
         val liteRtSupported = LiteRtRuntime.available && LiteRtBundle.hasSupportedAbi() && onLiteRtSelected != null
         val liteRtInstalled = liteRtSupported && LiteRtBundle.isInstalled(activity)
-        val liteRtRecommended = liteRtSupported && AccelerationCapability.hasOpenClLibrary()
+        val probedReport = HolosEngineHolder.loadValidProbeReport(activity, activeModel, prefs.cpuThreads)
+        val liteRtProbedDisabled = AccelerationCapability.isBackendDisabledByProbe(
+            probedReport?.entryFor(HolosEngineHolder.EP_LITERT)
+        )
+        val liteRtRecommended = liteRtSupported && AccelerationCapability.hasOpenClLibrary() && !liteRtProbedDisabled
         val liteRtActive = liteRtInstalled && activeModel != TtsModelId.SUPERTONIC_3 &&
             prefs.onnxAccelerator == HolosEngineHolder.EP_LITERT
 

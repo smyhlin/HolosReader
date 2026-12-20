@@ -173,7 +173,8 @@ object NarrationExporter {
             val deleted = runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
             if (deleted) return true
             return runCatching {
-                resolver.openOutputStream(uri, "wt")?.use { /* truncate to 0 bytes */ }
+                val stream = resolver.openOutputStream(uri, "wt") ?: return@runCatching false
+                stream.use { /* truncate to 0 bytes */ }
                 true
             }.getOrDefault(false)
         }
@@ -480,10 +481,18 @@ object NarrationExporter {
     fun resolveOnDeviceProfile(context: Context, prefs: ReaderPreferences): ExportProfile {
         val snapshot = TtsPlaybackController.resolveOfflineSnapshot(context, prefs)
         val voices = LinkedHashMap<String, String>()
-        voices["narrator"] = snapshot.selectedVoice?.takeIf { it.isNotBlank() } ?: "default"
         if (snapshot.adaptiveVoicesEnabled) {
-            snapshot.systemVoice?.takeIf { it.isNotBlank() }?.let { voices["system"] = it }
-            snapshot.dialogueVoice?.takeIf { it.isNotBlank() }?.let { voices["dialogue"] = it }
+            val plan = AdaptiveVoicePlan.capture(context, prefs)
+            voices["narrator"] = plan.assignments[VoiceRole.NARRATOR]?.voice?.takeIf { it.isNotBlank() }
+                ?: snapshot.selectedVoice?.takeIf { it.isNotBlank() } ?: "default"
+            plan.assignments[VoiceRole.SYSTEM]?.voice?.takeIf { it.isNotBlank() }
+                ?.let { voices["system"] = it }
+                ?: snapshot.systemVoice?.takeIf { it.isNotBlank() }?.let { voices["system"] = it }
+            plan.assignments[VoiceRole.DIALOGUE]?.voice?.takeIf { it.isNotBlank() }
+                ?.let { voices["dialogue"] = it }
+                ?: snapshot.dialogueVoice?.takeIf { it.isNotBlank() }?.let { voices["dialogue"] = it }
+        } else {
+            voices["narrator"] = snapshot.selectedVoice?.takeIf { it.isNotBlank() } ?: "default"
         }
         val addons = ArrayList<String>()
         if (snapshot.flashSrActive) addons.add("flashsr")

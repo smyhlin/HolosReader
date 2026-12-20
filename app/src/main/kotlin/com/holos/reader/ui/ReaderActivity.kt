@@ -6080,11 +6080,38 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         )
 
     private fun exportNarrationBlocked(settings: ReaderServerSettings, endpoint: ReaderServerSettings.Endpoint?): Boolean {
+        val hasPrivateCache = settings.needsExplicitSingleVoice(endpoint) && settings.privateCacheSelection(endpoint) != null
+        if (endpoint != null && !hasPrivateCache) {
+            val profileBlockedMsg = when {
+                settings.needsFlashSrChoice(endpoint) -> tr(
+                    "Серверний FlashSR недоступний або змінився. Перевірте налаштування сервера перед експортом.",
+                    "Server FlashSR is unavailable or changed. Review Server settings before exporting.",
+                )
+                settings.needsEmotionChoice(endpoint) -> tr(
+                    "Серверна модуляція темпу недоступна або змінилася. Перевірте налаштування сервера перед експортом.",
+                    "Server Emotion Pacing is unavailable or changed. Review Server settings before exporting.",
+                )
+                settings.needsContextualStressChoice(endpoint) -> tr(
+                    "Серверні контекстні наголоси недоступні. Перевірте налаштування сервера перед експортом.",
+                    "Server Contextual Stress is unavailable. Review Server settings before exporting.",
+                )
+                settings.needsExplicitSingleVoice(endpoint) -> tr(
+                    "Адаптивні голоси сервера недоступні. Оберіть голос у налаштуваннях сервера перед експортом.",
+                    "Adaptive server voices are unavailable. Choose a voice in Server settings before exporting.",
+                )
+                else -> null
+            }
+            if (profileBlockedMsg != null) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, profileBlockedMsg, Toast.LENGTH_LONG).show()
+                    }
+                }
+                return true
+            }
+        }
         if (!settings.needsNarrationControlsChoice(endpoint)) return false
-        if (!settings.hasPreparedBlockNarrationConflict(endpoint) &&
-            settings.needsExplicitSingleVoice(endpoint) &&
-            settings.privateCacheSelection(endpoint) != null
-        ) {
+        if (!settings.hasPreparedBlockNarrationConflict(endpoint) && hasPrivateCache) {
             return false
         }
         val message = if (settings.hasPreparedBlockNarrationConflict(endpoint)) tr(
@@ -6311,9 +6338,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                 currentChapterBlocks = currentChBlocks,
                                 spineHrefsProvider = { db.getAllSpineHrefs(b.id) },
                                 chapterParser = { idx, href ->
-                                    EpubStreamingParser.parseChapterWithAnchors(
-                                        z, SpineItem(idx, "s$idx", href, "application/xhtml+xml"),
-                                    )
+                                    val spineByIdx = db.getAllSpineItems(b.id).associateBy { it.index }
+                                    val item = spineByIdx[idx] ?: SpineItem(idx, "s$idx", href, "application/xhtml+xml")
+                                    EpubStreamingParser.parseChapterWithAnchors(z, item)
                                 },
                                 titleForChapter = ::chapterTitle,
                                 isRemote = remoteEndpoint != null,
@@ -6324,15 +6351,15 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         val file = db.getBookFile(b)
                         if (file.exists()) {
                             java.util.zip.ZipFile(file).use { z ->
+                                val spineByIdx = db.getAllSpineItems(b.id).associateBy { it.index }
                                 com.holos.reader.tts.NarrationExportCoordinator.planFullBook(
                                     totalChapters = totalChapters,
                                     currentChapterIndex = currentChIdx,
                                     currentChapterBlocks = currentChBlocks,
                                     spineHrefsProvider = { db.getAllSpineHrefs(b.id) },
                                     chapterParser = { idx, href ->
-                                        EpubStreamingParser.parseChapterWithAnchors(
-                                            z, SpineItem(idx, "s$idx", href, "application/xhtml+xml"),
-                                        )
+                                        val item = spineByIdx[idx] ?: SpineItem(idx, "s$idx", href, "application/xhtml+xml")
+                                        EpubStreamingParser.parseChapterWithAnchors(z, item)
                                     },
                                     titleForChapter = ::chapterTitle,
                                     isRemote = remoteEndpoint != null,
@@ -6461,10 +6488,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             "Exported ${result.chapters.size} ch (${secs}s, ${kb} KB)",
                         )
                     }
-                    is com.holos.reader.tts.NarrationExporter.ExportResult.Cancelled ->
-                        tr("Експорт скасовано", "Export cancelled")
-                    is com.holos.reader.tts.NarrationExporter.ExportResult.Failed ->
-                        tr("Помилка експорту: ${result.message}", "Export failed: ${result.message}")
+                    is com.holos.reader.tts.NarrationExporter.ExportResult.Cancelled -> {
+                        val baseMsg = tr("Експорт скасовано", "Export cancelled")
+                        if (result.incompleteOutputCleanedUp) baseMsg else "$baseMsg. " + tr(
+                            "Перевірте або видаліть неповний файл у вибраному місці.",
+                            "Check or remove the partial file at the chosen destination.",
+                        )
+                    }
+                    is com.holos.reader.tts.NarrationExporter.ExportResult.Failed -> {
+                        val baseMsg = tr("Помилка експорту: ${result.message}", "Export failed: ${result.message}")
+                        if (result.incompleteOutputCleanedUp) baseMsg else "$baseMsg. " + tr(
+                            "Перевірте або видаліть неповний файл у вибраному місці.",
+                            "Check or remove the partial file at the chosen destination.",
+                        )
+                    }
                 }
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }

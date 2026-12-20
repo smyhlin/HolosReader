@@ -2001,12 +2001,23 @@ class ReaderSettingsActivity : Activity() {
                 rebuildFullUi(restoreTabFocus = true)
             }
 
+            val hasOnnxHolosPack = HolosModelManager.downloadedModels(this).any { it != TtsModelId.SUPERTONIC_3 }
             enabledItems += IconMenuItem(
                 iconRes = R.drawable.ic_speed,
                 title = tr("Авто (Рекомендовано)", "Auto (Recommended)"),
                 subtitle = autoSubtitle,
                 checked = (selectedEp == HolosEngineHolder.EP_AUTO),
-            ) { pickAccel(HolosEngineHolder.EP_AUTO) }
+            ) {
+                if (liteRtActive && !hasOnnxHolosPack) {
+                    Toast.makeText(
+                        this,
+                        tr("Спочатку завантажте ONNX-модель HolosTTS, щоб вимкнути LiteRT.", "Download a HolosTTS ONNX model first to switch off LiteRT."),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } else {
+                    pickAccel(HolosEngineHolder.EP_AUTO)
+                }
+            }
 
             fun addEngineChoice(
                 epKey: String,

@@ -1315,6 +1315,19 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return out
     }
 
+    fun getAllSpineItems(bookId: String): List<SpineItem> {
+        val out = ArrayList<SpineItem>(256)
+        readableDatabase.rawQuery(
+            "SELECT idx, item_id, href, media_type, linear FROM spine WHERE book_id=? ORDER BY idx ASC",
+            arrayOf(bookId)
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(SpineItem(c.getInt(0), c.getString(1), c.getString(2), c.getString(3), c.getInt(4) != 0))
+            }
+        }
+        return out
+    }
+
     fun getSpineItem(bookId: String, index: Int): SpineItem? {
         readableDatabase.rawQuery(
             "SELECT idx, item_id, href, media_type, linear FROM spine WHERE book_id=? AND idx=?",
