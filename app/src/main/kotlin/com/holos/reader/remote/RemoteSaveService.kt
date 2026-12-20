@@ -164,15 +164,31 @@ class RemoteSaveService : Service() {
                         AppStrings.t(appContext, "Завантаження аудіо ($done/$total)…", "Downloading audio ($done/$total)…")
                 }
                 val now = SystemClock.elapsedRealtime()
-                val shouldNotify = mappedPhase != lastPhase || done >= total || now - lastNotificationMs >= 400L
+                val elapsed = now - lastNotificationMs
+                val shouldNotify = mappedPhase != lastPhase ||
+                    (mappedPhase == RemoteSavePhase.DOWNLOADING && done > 0) ||
+                    done >= total ||
+                    elapsed >= 400L
                 if (shouldNotify) {
                     lastNotificationMs = now
                     lastPhase = mappedPhase
                 }
+                val delayMs = if (!shouldNotify) (400L - elapsed).coerceAtLeast(1L) else 0L
                 main.post {
                     val updated = coordinator.updateProgress(handle.operationId, mappedPhase, done, total, message)
-                    if (updated != null && shouldNotify && foregroundReady && ownedRun === run) {
-                        postNotification(NOTIFICATION_ID, updated)
+                    if (updated != null && foregroundReady && ownedRun === run) {
+                        if (shouldNotify) {
+                            postNotification(NOTIFICATION_ID, updated)
+                        } else {
+                            main.postDelayed({
+                                val latest = coordinator.status
+                                if (latest != null && latest.operationId == handle.operationId &&
+                                    latest.phase == mappedPhase && foregroundReady && ownedRun === run
+                                ) {
+                                    postNotification(NOTIFICATION_ID, latest)
+                                }
+                            }, delayMs)
+                        }
                     }
                 }
             }

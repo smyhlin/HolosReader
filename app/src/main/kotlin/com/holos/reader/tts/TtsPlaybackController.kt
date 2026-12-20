@@ -270,6 +270,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
+    @Volatile private var externalSleepDeadlineElapsedMs: Long = 0L
+
+    fun setExternalSleepFadeDeadlineMs(deadlineElapsedMs: Long) {
+        externalSleepDeadlineElapsedMs = deadlineElapsedMs.coerceAtLeast(0L)
+    }
+
     fun setSleepTimerMinutes(minutes: Int) {
         sleepTracker.setMinutes(minutes)
         scheduleSleepDeadline(sessionGen.get(), activeCancel)
@@ -2054,8 +2060,15 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             if (currentTrack !== track) return
             val fade = listeningPrefs.audioEdgeFadeEnabled
             edgeGain = if (fade) PlaybackGain.edge(edgeFrom, edgeTo, SystemClock.elapsedRealtime() - edgeStartedAt) else edgeTo
+            val extDeadline = externalSleepDeadlineElapsedMs
+            val hasSleepDeadline = extDeadline > 0L || sleepTracker.hasActiveDeadline()
+            val sleepRemainingMs = if (extDeadline > 0L) {
+                (extDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            } else {
+                sleepTracker.remainingMs()
+            }
             val sleepGain = PlaybackGain.sleepFade(
-                sleepTracker.hasActiveDeadline(), sleepTracker.remainingMs(), listeningPrefs.sleepFadeEnabled,
+                hasSleepDeadline, sleepRemainingMs, listeningPrefs.sleepFadeEnabled,
             )
             val gain = PlaybackGain.combined(edgeGain, sleepGain)
             if (gain != lastAppliedGain) {
