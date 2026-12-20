@@ -46,7 +46,7 @@ object BookSearchIndex {
 
     const val BATCH_CHAPTERS = 50
     const val DEFAULT_PAGE_SIZE = 40
-    const val INDEX_REVISION = 5
+    const val INDEX_REVISION = 6
     private const val CANDIDATE_BATCH = 200
     private class BookIndexState {
         val lock = ReentrantLock()
