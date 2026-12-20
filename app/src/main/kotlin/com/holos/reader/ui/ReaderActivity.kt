@@ -501,6 +501,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     internal val galleryDecodeCommitCountForTest = java.util.concurrent.atomic.AtomicInteger(0)
     private var chapterTimeline = com.holos.reader.tts.ChapterTimeline(emptyList())
     private var activeBlockIndex: Int = -1
+    // R791: Pending anchor captured when a background sleep timer expires before viewport sync.
+    private var pendingBackgroundSleepAnchor: Triple<String, Int, Int>? = null
+    // R787: Book/chapter-scoped paused restart target preserved across paused speed/voice edits.
+    private var pendingPausedRestartAnchor: Triple<String, Int, Int>? = null
     private var activeWordStart: Int = -1
     private var activeWordEnd: Int = -1
     private var activeWordAlpha: Float = 1f
@@ -709,7 +713,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     Toast.makeText(this, tr("Книгу не знайдено", "Book not found"), Toast.LENGTH_SHORT).show()
                     return
                 }
-                finishScrubberPreview()
+                pendingBackgroundSleepAnchor = null
+        pendingPausedRestartAnchor = null
+        finishScrubberPreview()
                 saveProgress(event = com.holos.reader.tts.ProgressEvent.CHECKPOINT)
                 setIntent(intent)
                 recreate()
@@ -767,12 +773,26 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (contentCommitted && ::blocksListView.isInitialized && ::blocksAdapter.isInitialized) {
             blocksAdapter.notifyDataSetChanged()
             updateBookmarkIcon()
-            if (controller.isPlaying && followAudio && activeBlockIndex in currentBlocks.indices) {
+            val pendingSleep = pendingBackgroundSleepAnchor
+            if (pendingSleep != null && pendingSleep.first == book?.id && pendingSleep.second == chapterIndex && pendingSleep.third in currentBlocks.indices) {
+                pendingBackgroundSleepAnchor = null
+                activeBlockIndex = pendingSleep.third
+                viewportBlockIndex = pendingSleep.third
+                if (followAudio) {
+                    visiblePagination?.goToBlock(pendingSleep.third)
+                        ?: blocksListView.setSelectionFromTop(pendingSleep.third, blocksListView.height / 3)
+                }
+            } else if (controller.isPlaying && followAudio && activeBlockIndex in currentBlocks.indices) {
                 visiblePagination?.goToBlock(activeBlockIndex)
                     ?: blocksListView.setSelectionFromTop(activeBlockIndex, blocksListView.height / 3)
             }
             if (::audioSheet.isInitialized && audioSheet.isVisible()) {
-                audioSheet.updateState(activeBlockIndex, controller.isPlaying, controller.isPaused)
+                val overlayActive = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying
+                audioSheet.updateState(
+                    activeBlockIndex,
+                    overlayActive || controller.isPlaying,
+                    if (overlayActive) mediaOverlayController.isPaused else controller.isPaused,
+                )
             }
         }
     }
@@ -1073,7 +1093,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
                 } else if (position == currentBlocks.size) {
                     nextLinearChapterIndex?.let { next ->
-                        loadChapter(next, autoPlay = controller.isPlaying && !controller.isPaused)
+                        loadChapter(next, autoPlay = isAudioActivelyPlaying())
                     }
                 }
             }
@@ -1454,7 +1474,13 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         // Expandable Lyrics-Style Audio Bottom Sheet
         sleepAndLoopCoordinator = com.holos.reader.tts.ReaderSleepAndLoopCoordinator(
             onTimedSleepExpired = {
-                if (!isFinishing && !isDestroyed) stopNarration()
+                if (!isFinishing && !isDestroyed) {
+                    val bId = book?.id
+                    if (!isUiVisible && bId != null && ::controller.isInitialized && controller.isPlaying) {
+                        pendingBackgroundSleepAnchor = Triple(bId, chapterIndex, activeBlockIndex.coerceAtLeast(0))
+                    }
+                    stopNarration(preserveBackgroundSleepAnchor = true)
+                }
             },
             onSleepStateChanged = {
                 runOnUiThread {
@@ -1488,6 +1514,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 if (controller.isPlaying && !controller.isPaused) {
                     startPlaybackAt(currentAnchorBlock())
                 } else if (controller.isPlaying && controller.isPaused) {
+                    val bId = book?.id
+                    if (bId != null) {
+                        pendingPausedRestartAnchor = Triple(bId, chapterIndex, currentAnchorBlock())
+                    }
                     controller.stop()
                 }
             }
@@ -1903,8 +1933,18 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         return (chStart + (frac * (chPages - 1)).roundToInt() + 1).coerceIn(1, totalBookPages.coerceAtLeast(1))
     }
 
-    private fun currentAnchorBlock(): Int =
-        if (controller.isPlaying) activeBlockIndex.coerceAtLeast(0) else viewportBlockIndex.coerceAtLeast(0)
+    private fun currentAnchorBlock(): Int {
+        val bId = book?.id
+        val pendingSleep = pendingBackgroundSleepAnchor
+        if (pendingSleep != null && pendingSleep.first == bId && pendingSleep.second == chapterIndex) {
+            return pendingSleep.third.coerceAtLeast(0)
+        }
+        val pendingRestart = pendingPausedRestartAnchor
+        if (pendingRestart != null && pendingRestart.first == bId && pendingRestart.second == chapterIndex) {
+            return pendingRestart.third.coerceAtLeast(0)
+        }
+        return if (controller.isPlaying) activeBlockIndex.coerceAtLeast(0) else viewportBlockIndex.coerceAtLeast(0)
+    }
 
     private fun chapterTitleLabel(title: String?, index: Int, totalChapters: Int): String =
         title ?: tr("Розділ ${index + 1} / $totalChapters", "Chapter ${index + 1} / $totalChapters")
@@ -2408,7 +2448,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private fun stopNarration(
         stopService: Boolean = true,
         expectedOwnershipGen: Long? = null,
+        preserveBackgroundSleepAnchor: Boolean = false,
     ) {
+        if (!preserveBackgroundSleepAnchor) pendingBackgroundSleepAnchor = null
+        pendingPausedRestartAnchor = null
         val moCtrl = if (::mediaOverlayController.isInitialized) mediaOverlayController else null
         com.holos.reader.tts.ReaderNarrationStopCoordinator.stopActiveNarration(
             ttsController = if (::controller.isInitialized) controller else null,
@@ -2459,13 +2502,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 controller.pauseIfPlaying()
             }
         } else {
-            val target = com.holos.reader.tts.ReadingProgressPolicy.resolveIdlePlayBlock(
-                blocks = currentBlocks,
-                viewportBlockIndex = viewportBlockIndex,
-                activeBlockIndex = activeBlockIndex,
-                isResumingPaused = false,
-            )
-            startPlaybackAt(target, isPlainIdleResume = true)
+            val bId = book?.id
+            val pendingRestart = pendingPausedRestartAnchor?.takeIf { it.first == bId && it.second == chapterIndex }
+            val pendingSleep = pendingBackgroundSleepAnchor?.takeIf { it.first == bId && it.second == chapterIndex }
+            pendingPausedRestartAnchor = null
+            pendingBackgroundSleepAnchor = null
+            val target = pendingRestart?.third
+                ?: pendingSleep?.third
+                ?: com.holos.reader.tts.ReadingProgressPolicy.resolveIdlePlayBlock(
+                    blocks = currentBlocks,
+                    viewportBlockIndex = viewportBlockIndex,
+                    activeBlockIndex = activeBlockIndex,
+                    isResumingPaused = false,
+                )
+            startPlaybackAt(target, isPlainIdleResume = pendingRestart == null)
         }
     }
 
@@ -2619,13 +2669,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         if (::sleepAndLoopCoordinator.isInitialized) {
             sleepAndLoopCoordinator.onAudioModeChanged()
         }
-        if (mode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY ||
-            controller.explicitLocalWavForChapter(book?.id, chapterIndex) != null
-        ) {
-            controller.stop()
-        }
-        if (mode != com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY && ::mediaOverlayController.isInitialized) {
-            mediaOverlayController.stop()
+        val displaceTts = (mode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY ||
+            controller.explicitLocalWavForChapter(book?.id, chapterIndex) != null) &&
+            (::controller.isInitialized && (controller.isPlaying || controller.isPaused || ReaderAudioService.currentOwnershipGenerationIfOwner(controller) > 0L))
+        val displaceOverlay = mode != com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY &&
+            ::mediaOverlayController.isInitialized &&
+            (mediaOverlayController.isPlaying || mediaOverlayController.isPaused || ReaderAudioService.currentOwnershipGenerationIfOwner(mediaOverlayController) > 0L)
+        if (displaceTts || displaceOverlay) {
+            stopNarration(stopService = true)
+        } else {
+            if (mode == com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY ||
+                controller.explicitLocalWavForChapter(book?.id, chapterIndex) != null
+            ) {
+                controller.stop()
+            }
+            if (mode != com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY && ::mediaOverlayController.isInitialized) {
+                mediaOverlayController.stop()
+            }
         }
     }
 
@@ -4188,7 +4248,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 ),
                 Toast.LENGTH_SHORT,
             ).show()
-            seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
+            val pinnedWav = controller.explicitLocalWavForChapter(book?.id, chapterIndex)
+            if (pinnedWav != null) {
+                controller.stop()
+                startPlaybackInternal(
+                    activeBlockIndex.coerceAtLeast(0),
+                    explicitOfflineWavFile = pinnedWav,
+                    offlineOnly = true,
+                )
+            } else {
+                seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
+            }
         }
     }
 
@@ -4403,6 +4473,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 seekPlaybackAt(activeBlockIndex.coerceAtLeast(0))
             }
             com.holos.reader.tts.TtsSpeedChangeAction.STOP_PAUSED_LIVE_TTS -> {
+                val bId = book?.id
+                if (bId != null) {
+                    pendingPausedRestartAnchor = Triple(bId, chapterIndex, currentAnchorBlock())
+                }
                 controller.stop()
             }
             com.holos.reader.tts.TtsSpeedChangeAction.IDLE_NO_PLAYBACK -> Unit
@@ -4827,7 +4901,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         tr("← Попередній розділ", "← Previous chapter"),
                         tr("Попередній розділ", "Previous chapter"),
                     ) {
-                        loadChapter(prev, autoPlay = controller.isPlaying && !controller.isPaused)
+                        loadChapter(prev, autoPlay = isAudioActivelyPlaying())
                     }
                     row.addView(
                         prevBtn,
@@ -4841,7 +4915,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         tr("Наступний розділ →", "Next chapter →"),
                         tr("Наступний розділ", "Next chapter"),
                     ) {
-                        loadChapter(next, autoPlay = controller.isPlaying && !controller.isPaused)
+                        loadChapter(next, autoPlay = isAudioActivelyPlaying())
                     }
                     row.addView(nextBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 } else {
@@ -5854,13 +5928,14 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 },
                 IconMenuItem(R.drawable.ic_headphones, tr("Адаптивна озвучка", "Adaptive Narration"), tr("Оповідач · [СИСТЕМА] · Діалоги (—)", "Narrator · [SYSTEM] · Dialogue (—)"), checked = prefs.adaptiveVoicesEnabled) {
                     miniPlayerPill.visibility = View.VISIBLE
+                    val overlayActive = ::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying
                     audioSheet.showVoiceSettings(
                         bookTitle = book?.title.orEmpty(),
                         chapterTitle = chapterTitle,
                         coverBmp = coverBitmap,
                         activeIdx = activeBlockIndex.coerceAtLeast(0),
-                        isPlaying = controller.isPlaying,
-                        isPaused = controller.isPaused,
+                        isPlaying = overlayActive || controller.isPlaying,
+                        isPaused = if (overlayActive) mediaOverlayController.isPaused else controller.isPaused,
                     )
                     updateReaderCanvasAccessibilityForOverlays()
                 },
