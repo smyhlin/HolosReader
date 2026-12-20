@@ -952,7 +952,6 @@ object DictionaryLookupDialog {
             activeServerCancel = cancelToken
             val requestSeq = ++lookupSeq
             val preservedBadge = currentModeBadge
-            val preservedIndex = selectedEntryIndex
             loadMoreBtn.isEnabled = false
             lookupExecutor.execute {
                 val outcome = OptionalServerDictionaryClient.loadNextPage(
@@ -976,9 +975,16 @@ object DictionaryLookupDialog {
                     }
                     when (outcome) {
                         is ServerLookupOutcome.Success -> {
+                            val liveSelected = currentResult?.entries?.getOrNull(selectedEntryIndex)
+                            val restoredIndex = if (liveSelected != null) {
+                                outcome.result.entries.indexOfFirst { it == liveSelected }
+                                    .takeIf { it >= 0 } ?: selectedEntryIndex
+                            } else {
+                                selectedEntryIndex
+                            }
                             activeContinuation = outcome.continuation
                             activeContinuationConfig = if (outcome.continuation != null) cfg else null
-                            renderSelectedEntry(outcome.result, preservedIndex, modeBadge = preservedBadge)
+                            renderSelectedEntry(outcome.result, restoredIndex, modeBadge = preservedBadge)
                         }
                         is ServerLookupOutcome.Unsupported -> {
                             activeContinuation = null
