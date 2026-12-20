@@ -128,6 +128,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     private lateinit var db: BookDatabase
     private lateinit var prefs: ReaderPreferences
     private lateinit var controller: TtsPlaybackController
+    @Volatile
+    private var activeTtsOwnershipGen: Long = 0L
+    @Volatile
+    private var activeOverlayOwnershipGen: Long = 0L
     private lateinit var audioSheet: AudioSheetController
     private lateinit var tocSheet: TocSheetController
     private val autoScrollHandler = Handler(Looper.getMainLooper())
@@ -590,35 +594,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
         controller = TtsPlaybackController(this).also {
             it.listener = this
-            ReaderAudioService.activeController = it
-            ReaderAudioService.onSkipNextAction = {
-                runOnUiThread {
-                    if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
-                        mediaOverlayController.jumpClip(+1)
-                    } else {
-                        jumpBlock(+1)
-                    }
-                }
-            }
-            ReaderAudioService.onSkipPrevAction = {
-                runOnUiThread {
-                    if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
-                        mediaOverlayController.jumpClip(-1)
-                    } else {
-                        jumpBlock(-1)
-                    }
-                }
-            }
-            ReaderAudioService.onSeekFractionAction = { frac ->
-                runOnUiThread {
-                    if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
-                        mediaOverlayController.seekToFraction(frac)
-                    } else if (currentBlocks.isNotEmpty()) {
-                        val target = chapterTimeline.blockIndexForFraction(frac)
-                        seekPlaybackAt(target)
-                    }
-                }
-            }
         }
 
         val bookId = intent.getStringExtra(EXTRA_BOOK_ID)
@@ -957,23 +932,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         var ownedAudioService = false
         if (::mediaOverlayController.isInitialized) {
             mediaOverlayController.close()
-            if (ReaderAudioService.activeController === mediaOverlayController) {
+            val moGen = activeOverlayOwnershipGen.takeIf { it > 0L }
+            if (ReaderAudioService.releaseOwnershipIfOwner(mediaOverlayController, moGen)) {
                 ownedAudioService = true
-                ReaderAudioService.activeController = null
-                ReaderAudioService.onSkipNextAction = null
-                ReaderAudioService.onSkipPrevAction = null
-                ReaderAudioService.onSeekFractionAction = null
             }
+            activeOverlayOwnershipGen = 0L
         }
         if (::controller.isInitialized) {
             controller.close()
-            if (ReaderAudioService.activeController === controller) {
+            val ttsGen = activeTtsOwnershipGen.takeIf { it > 0L }
+            if (ReaderAudioService.releaseOwnershipIfOwner(controller, ttsGen)) {
                 ownedAudioService = true
-                ReaderAudioService.activeController = null
-                ReaderAudioService.onSkipNextAction = null
-                ReaderAudioService.onSkipPrevAction = null
-                ReaderAudioService.onSeekFractionAction = null
             }
+            activeTtsOwnershipGen = 0L
         }
         activeNarrationExportCancel?.set(true)
         if (::audioSheet.isInitialized) audioSheet.destroy()
@@ -2213,6 +2184,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             positionMs = posMs,
                             durationMs = durMs,
                             speed = mediaOverlayController.playbackSpeed,
+                            owner = mediaOverlayController,
+                            ownershipGen = activeOverlayOwnershipGen,
                         )
                         if (::audioSheet.isInitialized && audioSheet.isVisible()) {
                             audioSheet.updateState(idx, mediaOverlayController.isPlaying, mediaOverlayController.isPaused)
@@ -2249,6 +2222,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         positionMs = posMs,
                         durationMs = durMs,
                         speed = com.holos.reader.tts.MediaSessionClockPolicy.TTS_WALL_CLOCK_RATE,
+                        owner = controller,
+                        ownershipGen = activeTtsOwnershipGen,
                     )
                     if (::audioSheet.isInitialized && audioSheet.isVisible()) {
                         audioSheet.updateState(idx, isPlaying = true, isPaused = true)
@@ -2315,7 +2290,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             return
         }
         if (::mediaOverlayController.isInitialized) mediaOverlayController.stop()
-        ReaderAudioService.activeController = controller
         val idx = blockIdx.coerceIn(0, currentBlocks.lastIndex)
         activeBlockIndex = idx
         miniPlayerPill.visibility = View.VISIBLE
@@ -2335,6 +2309,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             expectedContentDigest = expectedLocalDigest,
         )
         if (gen > 0L) {
+            val ownerGen = claimAudioServiceOwnership(controller)
             playbackStartCount.incrementAndGet()
             val (posMs, durMs) = estimateChapterAudioTiming(idx)
             val snippet = currentBlocks.getOrNull(idx)?.text?.trim()?.take(90)
@@ -2349,6 +2324,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 durationMs = durMs,
                 speed = com.holos.reader.tts.MediaSessionClockPolicy.TTS_WALL_CLOCK_RATE,
                 sessionGen = gen,
+                ownershipGen = ownerGen,
             )
         }
     }
@@ -2445,6 +2421,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         positionMs = posMs,
                         durationMs = durMs,
                         speed = mediaOverlayController.playbackSpeed,
+                        owner = mediaOverlayController,
+                        ownershipGen = activeOverlayOwnershipGen,
                     )
                 } else if (!controller.isPlaying) {
                     ReaderAudioService.stopIfOwner(this@ReaderActivity, mediaOverlayController)
@@ -2489,6 +2467,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         positionMs = chapterPositionMs,
                         durationMs = totalDurationMs,
                         speed = mediaOverlayController.playbackSpeed,
+                        owner = mediaOverlayController,
+                        ownershipGen = activeOverlayOwnershipGen,
                     )
                 }
             }
@@ -2558,6 +2538,67 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     fun hasCurrentChapterMediaOverlay(): Boolean = currentChapterOverlay != null
 
+    private fun claimAudioServiceOwnership(owner: com.holos.reader.tts.MediaPlaybackController): Long {
+        val isOverlay = ::mediaOverlayController.isInitialized && owner === mediaOverlayController
+        val expectedGenProvider = { if (isOverlay) activeOverlayOwnershipGen else activeTtsOwnershipGen }
+        val gen = ReaderAudioService.claimOwnership(
+            controller = owner,
+            notificationTargetActivity = ReaderActivity::class.java,
+            onSkipNext = {
+                val expectedGen = expectedGenProvider()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || !ReaderAudioService.isCurrentOwner(owner, expectedGen.takeIf { it > 0L })) {
+                        return@runOnUiThread
+                    }
+                    if (isOverlay) {
+                        if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                            mediaOverlayController.jumpClip(+1)
+                        }
+                    } else {
+                        jumpBlock(+1)
+                    }
+                }
+            },
+            onSkipPrev = {
+                val expectedGen = expectedGenProvider()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || !ReaderAudioService.isCurrentOwner(owner, expectedGen.takeIf { it > 0L })) {
+                        return@runOnUiThread
+                    }
+                    if (isOverlay) {
+                        if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                            mediaOverlayController.jumpClip(-1)
+                        }
+                    } else {
+                        jumpBlock(-1)
+                    }
+                }
+            },
+            onSeekFraction = { frac ->
+                val expectedGen = expectedGenProvider()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || !ReaderAudioService.isCurrentOwner(owner, expectedGen.takeIf { it > 0L })) {
+                        return@runOnUiThread
+                    }
+                    if (isOverlay) {
+                        if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
+                            mediaOverlayController.seekToFraction(frac)
+                        }
+                    } else if (currentBlocks.isNotEmpty()) {
+                        val target = chapterTimeline.blockIndexForFraction(frac)
+                        seekPlaybackAt(target)
+                    }
+                }
+            },
+        )
+        if (isOverlay) {
+            activeOverlayOwnershipGen = gen
+        } else {
+            activeTtsOwnershipGen = gen
+        }
+        return gen
+    }
+
     fun startMediaOverlayPlayback(
         clipIndex: Int? = null,
         audioPositionMs: Long? = null,
@@ -2567,10 +2608,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     ): Long {
         val b = book ?: return 0L
         val overlay = currentChapterOverlay ?: return 0L
+        if (overlay.clips.isEmpty()) return 0L
         controller.stop()
         prefs.audioPlaybackMode = com.holos.reader.tts.AudioPlaybackMode.MEDIA_OVERLAY
         prefs.mediaOverlaySkipNotes = skipNotes
-        ReaderAudioService.activeController = mediaOverlayController
         miniPlayerPill.visibility = View.VISIBLE
         val resumeState = if (clipIndex == null && audioPositionMs == null) {
             com.holos.reader.tts.MediaOverlayResumeStore(this).load(b.id)
@@ -2579,6 +2620,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val resolvedClip = clipIndex ?: resumeState?.clipIndex ?: 0
         val resolvedPosMs = audioPositionMs ?: resumeState?.audioPositionMs
         val chapterSnapshot = ParsedChapter(currentBlocks, currentAnchorToBlock, currentAnchorRanges)
+        var ownerGen = if (!requireFocusGrant) {
+            claimAudioServiceOwnership(mediaOverlayController)
+        } else 0L
         val gen = mediaOverlayController.startOverlay(
             bookId = b.id,
             epubFile = db.getBookFile(b),
@@ -2592,6 +2636,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             allowSkippableStart = allowSkippableStart,
         )
         if (gen > 0L) {
+            if (ownerGen == 0L) {
+                ownerGen = claimAudioServiceOwnership(mediaOverlayController)
+            }
             val (posMs, durMs) = mediaOverlayController.currentChapterTimingMs()
             val snippet = currentBlocks.getOrNull(activeBlockIndex.coerceAtLeast(0))?.text?.trim()?.take(90)
                 ?.ifBlank { b.title } ?: b.title
@@ -2605,6 +2652,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 durationMs = durMs,
                 speed = prefs.speechSpeed,
                 sessionGen = if (requireFocusGrant) gen else 0L,
+                ownershipGen = ownerGen,
             )
         }
         return gen
@@ -2965,6 +3013,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     positionMs = posMs,
                     durationMs = durMs,
                     speed = com.holos.reader.tts.MediaSessionClockPolicy.TTS_WALL_CLOCK_RATE,
+                    owner = controller,
+                    ownershipGen = activeTtsOwnershipGen,
                 )
             } else if (!isPlaying) {
                 ReaderAudioService.stopIfOwner(this, controller)
@@ -3935,7 +3985,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     playbackNotBeforeMs = if (prefs.chapterPauseEnabled) finishedAtMs + 800L else 0L,
                 )
             } else {
-                ReaderAudioService.stop(this)
+                ReaderAudioService.stopIfOwner(this, controller, expectedGeneration = generation)
                 miniPlayBtn.setImageResource(R.drawable.ic_play)
                 miniPlayBtn.contentDescription = tr("Відтворити", "Play")
                 if (audioSheet.isVisible()) audioSheet.updateState(activeBlockIndex, isPlaying = false, isPaused = false)
@@ -3953,9 +4003,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     override fun onMeteredPcmFallbackConsentRequired(blockIndex: Int, voiceName: String, sampleRate: Int) {
         sessionTracker.setAudioBuffering(false)
         sessionTracker.setAudioPlaying(false)
+        val generation = controller.currentSessionGeneration
         runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            ReaderAudioService.stop(this)
+            if (isFinishing || isDestroyed || controller.currentSessionGeneration != generation) return@runOnUiThread
+            ReaderAudioService.stopIfOwner(this, controller, expectedGeneration = generation)
             miniPlayBtn.setImageResource(R.drawable.ic_play)
             miniPlayBtn.contentDescription = tr("Відтворити", "Play")
             audioSheet.updateEffectiveTransport(null)
@@ -4235,6 +4286,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     positionMs = posMs,
                     durationMs = durMs,
                     speed = controller.effectiveMediaSessionSpeed(prefs.speechSpeed),
+                    owner = controller,
+                    ownershipGen = activeTtsOwnershipGen,
                 )
             }
             com.holos.reader.tts.TtsSpeedChangeAction.RESTART_LIVE_AT_ACTIVE_BLOCK -> {

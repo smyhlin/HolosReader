@@ -177,25 +177,27 @@ private class AndroidAudiobookScheduler : AudiobookScheduler {
 }
 
 private class AndroidAudiobookServiceBridge(private val appCtx: Context) : AudiobookServiceBridge {
+    @Volatile
+    private var boundController: LocalAudiobookPlaybackController? = null
+    @Volatile
+    private var boundOwnershipGen: Long = 0L
+
     override fun bind(
         controller: LocalAudiobookPlaybackController,
         onSkipNext: () -> Unit,
         onSkipPrev: () -> Unit,
         onSeekFraction: (Float) -> Unit,
     ) {
-        val previous = ReaderAudioService.activeController
-        if (previous != null && previous !== controller) {
-            if (previous is LocalAudiobookPlaybackController) {
-                previous.retireAsSuperseded()
-            } else {
-                previous.stop()
-            }
-        }
-        ReaderAudioService.activeController = controller
-        ReaderAudioService.activeNotificationTargetActivity = com.holos.reader.ui.LocalAudiobookActivity::class.java
-        ReaderAudioService.onSkipNextAction = onSkipNext
-        ReaderAudioService.onSkipPrevAction = onSkipPrev
-        ReaderAudioService.onSeekFractionAction = onSeekFraction
+        val ownershipGen = ReaderAudioService.claimOwnership(
+            controller = controller,
+            notificationTargetActivity = com.holos.reader.ui.LocalAudiobookActivity::class.java,
+            onSkipNext = onSkipNext,
+            onSkipPrev = onSkipPrev,
+            onSeekFraction = onSeekFraction,
+            onRetire = { controller.retireAsSuperseded() },
+        )
+        boundController = controller
+        boundOwnershipGen = ownershipGen
     }
 
     override fun start(
@@ -218,6 +220,7 @@ private class AndroidAudiobookServiceBridge(private val appCtx: Context) : Audio
             durationMs = durationMs,
             speed = speed,
             sessionGen = sessionGen,
+            ownershipGen = boundOwnershipGen,
         )
     }
 
@@ -237,6 +240,8 @@ private class AndroidAudiobookServiceBridge(private val appCtx: Context) : Audio
             positionMs = positionMs,
             durationMs = durationMs,
             speed = speed,
+            owner = boundController,
+            ownershipGen = boundOwnershipGen,
         )
     }
 
@@ -245,12 +250,9 @@ private class AndroidAudiobookServiceBridge(private val appCtx: Context) : Audio
     }
 
     override fun releaseIfOwner(controller: LocalAudiobookPlaybackController, stopService: Boolean) {
-        if (stopService && ReaderAudioService.activeController === controller) {
-            ReaderAudioService.activeController = null
-            ReaderAudioService.onSkipNextAction = null
-            ReaderAudioService.onSkipPrevAction = null
-            ReaderAudioService.onSeekFractionAction = null
-            ReaderAudioService.activeNotificationTargetActivity = null
+        val expectedGen = boundOwnershipGen.takeIf { boundController === controller && it > 0L }
+        if (stopService && ReaderAudioService.releaseOwnershipIfOwner(controller, expectedGen)) {
+            boundOwnershipGen = 0L
             ReaderAudioService.stop(appCtx)
         }
     }
