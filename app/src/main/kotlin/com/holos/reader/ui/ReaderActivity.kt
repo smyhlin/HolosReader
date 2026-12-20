@@ -1547,10 +1547,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             override fun onSleepTimerMinutesSelected(minutes: Int) {
                 controller.setSleepTimerMinutes(0)
                 sleepAndLoopCoordinator.setSleepTimerMinutes(minutes)
+                controller.setExternalSleepFadeDeadlineMs(sleepAndLoopCoordinator.sleepDeadlineElapsedMs)
             }
             override fun onSleepAtChapterEndSelected() {
                 controller.setSleepTimerMinutes(0)
                 sleepAndLoopCoordinator.setSleepAtChapterEnd(true)
+                controller.setExternalSleepFadeDeadlineMs(0L)
             }
             override fun onFontDelta(deltaSp: Float) {
                 prefs.fontSizeSp = prefs.fontSizeSp + deltaSp
@@ -3255,6 +3257,12 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     override fun onActiveBlockChanged(blockIndex: Int) {
+        if (blockIndex != activeBlockIndex) {
+            wordAnimator?.cancel()
+            wordAnimator = null
+            activeWordStart = -1
+            activeWordEnd = -1
+        }
         val callbackGeneration = controller.currentSessionGeneration
         runOnUiThread {
             if (isFinishing || isDestroyed || controller.currentSessionGeneration != callbackGeneration) return@runOnUiThread
@@ -4590,6 +4598,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     4 -> sleepAndLoopCoordinator.setSleepTimerMinutes(60)
                     5 -> sleepAndLoopCoordinator.setSleepAtChapterEnd(true)
                 }
+                controller.setExternalSleepFadeDeadlineMs(sleepAndLoopCoordinator.sleepDeadlineElapsedMs)
                 Toast.makeText(this, tr("Таймер: ${labels[which]}", "Sleep timer: ${labels[which]}"), Toast.LENGTH_SHORT).show()
             }
             .showThemed()
