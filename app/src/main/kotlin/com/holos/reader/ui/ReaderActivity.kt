@@ -2417,7 +2417,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private val mediaOverlayListener = object : com.holos.reader.tts.MediaOverlayPlaybackController.Listener {
         override fun onPlaybackStateChanged(isPlaying: Boolean, isPaused: Boolean, statusText: String) {
-            sessionTracker.setAudioPlaying(isPlaying && !isPaused)
+            sessionTracker.setAudioPlaying(isPlaying && !isPaused && mediaOverlayController.isActuallyPlaying)
             val callbackGen = mediaOverlayController.currentSessionGeneration
             runOnUiThread {
                 if (isFinishing || isDestroyed || mediaOverlayController.currentSessionGeneration != callbackGen) return@runOnUiThread
