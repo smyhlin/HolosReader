@@ -1866,6 +1866,17 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val autoPlayEpoch = if (autoPlay) chapterAutoPlayGate.beginAutoPlay() else 0L
         activeMeteredPcmConsentDialog?.dismiss()
         activeMeteredPcmConsentDialog = null
+        // R778: Retire outgoing TTS/overlay MediaSession ownership before chapter navigation replaces the timeline.
+        val outgoingTtsGen = ReaderAudioService.currentOwnershipGenerationIfOwner(controller)
+        val outgoingOverlayGen = if (::mediaOverlayController.isInitialized) {
+            ReaderAudioService.currentOwnershipGenerationIfOwner(mediaOverlayController)
+        } else 0L
+        if (outgoingTtsGen > 0L) {
+            ReaderAudioService.releaseOwnershipIfOwner(controller, expectedOwnershipGeneration = outgoingTtsGen)
+        }
+        if (outgoingOverlayGen > 0L && ::mediaOverlayController.isInitialized) {
+            ReaderAudioService.releaseOwnershipIfOwner(mediaOverlayController, expectedOwnershipGeneration = outgoingOverlayGen)
+        }
         controller.stop()
         if (::mediaOverlayController.isInitialized) mediaOverlayController.stop()
         chapterLoadPending = true
@@ -2604,7 +2615,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                         if (::mediaOverlayController.isInitialized && mediaOverlayController.isPlaying) {
                             mediaOverlayController.seekToFraction(frac)
                         }
-                    } else if (currentBlocks.isNotEmpty()) {
+                    } else if (!chapterLoadPending && controller.isPlaying && currentBlocks.isNotEmpty()) {
                         val target = chapterTimeline.blockIndexForFraction(frac)
                         seekPlaybackAt(target)
                     }
