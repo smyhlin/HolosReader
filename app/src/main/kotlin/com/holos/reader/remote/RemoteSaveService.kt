@@ -212,7 +212,8 @@ class RemoteSaveService : Service() {
                     )
                 } catch (failure: ReaderSaveException) {
                     if (failure.stage == ReaderSaveStage.DISCOVER &&
-                        failure.api?.problem == ReaderApiProblem.RECIPE_CHANGED &&
+                        (failure.api?.errorCode == "emotion_recipe_changed" ||
+                            failure.api?.problem == ReaderApiProblem.EMOTION_UNAVAILABLE) &&
                         stillAllowed()
                     ) {
                         settings.markEmotionChanged(req.endpoint, req.emotion)
@@ -552,11 +553,18 @@ internal fun formatRemoteSaveErrorMessage(
         )
     }
     if (emotion && failure?.stage == ReaderSaveStage.DISCOVER &&
-        failure.api?.problem in setOf(ReaderApiProblem.INCOMPATIBLE, ReaderApiProblem.RECIPE_CHANGED)
+        (failure.api?.problem == ReaderApiProblem.INCOMPATIBLE ||
+            (failure.api?.problem == ReaderApiProblem.RECIPE_CHANGED && failure.api.errorCode == "emotion_recipe_changed"))
     ) {
         return tr(
             "Сервер не підтвердив модуляцію темпу. Перевірте підключення або вимкніть цей режим у налаштуваннях.",
             "The server did not confirm Emotion Pacing. Retest the connection or turn it off in settings.",
+        )
+    }
+    if (failure?.stage == ReaderSaveStage.DISCOVER && failure.api?.problem == ReaderApiProblem.RECIPE_CHANGED) {
+        return tr(
+            "Профіль офлайн-голосу сервера змінився. Протестуйте підключення в налаштуваннях сервера й повторіть збереження.",
+            "The server's offline voice profile changed. Retest the connection in Server settings and try saving again.",
         )
     }
     return when (failure?.problem) {

@@ -174,7 +174,7 @@ internal class ReaderChapterJob(
         flashSr?.verify(capabilities, offline = true)
         verifyOfflineNarrationControl(capabilities, offline, adaptivePlan, flashSr, narrationControl)
         if (emotionPacing != null && (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing))
-            throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+            throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, errorCode = "emotion_recipe_changed")
         val effectivePlan = flashSr?.combinedPlan ?: adaptivePlan
         val offlineCatalogVoices = effectivePlan?.catalog(capabilities, flashSr != null)?.offline
         val defaultOfflineVoice = if (flashSr != null) capabilities.flashSrOfflineVoice else offline.voice

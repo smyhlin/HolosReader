@@ -147,6 +147,26 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
     }
 
     /** Commit only capabilities-verified settings and only if the draft's saved endpoint still exists. */
+    fun beginCatalogRefresh(): Long = synchronized(prefs) {
+        (prefs.getLong(CATALOG_MUTATION_GEN, 0L) + 1L).also {
+            prefs.edit().putLong(CATALOG_MUTATION_GEN, it).apply()
+        }
+    }
+
+    fun currentCatalogGeneration(): Long = synchronized(prefs) {
+        prefs.getLong(CATALOG_MUTATION_GEN, 0L)
+    }
+
+    fun saveTestedIfCurrent(
+        endpoint: Endpoint,
+        capabilities: ReaderCapabilities,
+        replacing: Endpoint?,
+        expectedCatalogGen: Long,
+    ): Boolean = synchronized(prefs) {
+        if (prefs.getLong(CATALOG_MUTATION_GEN, 0L) != expectedCatalogGen) return@synchronized false
+        saveTested(endpoint, capabilities, replacing)
+    }
+
     fun saveTested(endpoint: Endpoint, capabilities: ReaderCapabilities, replacing: Endpoint?): Boolean {
         val voice = capabilities.live
         if (!voice.acceptsPreparedText) return false
@@ -200,6 +220,7 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
                 capabilities.voiceEnrollment.takeIf { !endpoint.origin.isPrivateLanHttp && !endpoint.token.isNullOrBlank() },
                 capabilities.sync.takeIf { endpoint.token != null },
                 defaultControls, flashControls, perProfileControls, offlineVoice, previous)
+            prefs.edit().putLong(CATALOG_MUTATION_GEN, (previous[CATALOG_MUTATION_GEN] as? Long ?: 0L) + 1L).apply()
             true
         }
     }
@@ -436,7 +457,8 @@ internal class ReaderServerSettings internal constructor(private val prefs: Shar
 
     companion object {
         // Part of the same preference transaction as the approved endpoint and enrollment capability.
-        private const val CONFIG_EPOCH = "credential_generation"
+        private const val CATALOG_MUTATION_GEN = "catalog_mutation_gen"
+        const val CONFIG_EPOCH = "credential_generation"
 
         internal fun legacyAdaptiveFingerprintFor(
             approved: ReaderAdaptivePlan,

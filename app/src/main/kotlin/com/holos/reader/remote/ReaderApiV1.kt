@@ -704,7 +704,10 @@ internal class ReaderApiV1(
             allowMeteredPcmFallback = allowMeteredPcmFallback,
         )
         val selected = when (decision) {
-            is LiveFormatDecision.Blocked -> throw ReaderApiException(ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED)
+            is LiveFormatDecision.Blocked -> throw ReaderApiException(
+                ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED,
+                errorCode = if (serverSupportsOpus && !deviceHasOpusDecoder()) "opus_decoder_unavailable" else null,
+            )
             is LiveFormatDecision.Selected -> decision
         }
         fun isRetryableBusy(error: ReaderApiException): Boolean =

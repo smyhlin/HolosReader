@@ -1934,7 +1934,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun currentAnchorBlock(): Int {
-    private fun currentAnchorBlock(): Int {
         val bId = book?.id
         val pendingSleep = pendingBackgroundSleepAnchor
         if (pendingSleep != null && pendingSleep.first == bId && pendingSleep.second == chapterIndex) {
@@ -1951,7 +1950,6 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         } else {
             viewportBlockIndex.coerceAtLeast(0)
         }
-    }
     }
 
     private fun chapterTitleLabel(title: String?, index: Int, totalChapters: Int): String =
@@ -4243,8 +4241,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 .setTitle(tr("Економія трафіку: резервний PCM", "Data saver: PCM fallback"))
                 .setMessage(
                     tr(
-                        "Сервер або голос «$voiceName» не підтримує Ogg Opus. Продовження відтворення у лімітованій мережі використає нестиснений PCM16 ($khz) із більшим обсягом трафіку. Дозволити PCM16 для цього відтворення?",
-                        "The server or voice \"$voiceName\" does not support Ogg Opus. Continuing playback on this metered network will stream uncompressed PCM16 ($khz), using significantly more data. Allow PCM16 for this playback?",
+                        "Не вдалося використати Ogg Opus для «$voiceName» (сервер не підтримує Opus або декодер Android недоступний). Продовження у лімітованій мережі використає нестиснений PCM16 ($khz) із більшим обсягом трафіку. Дозволити PCM16 для цього відтворення?",
+                        "Ogg Opus could not be used for \"$voiceName\" (the server may not support Opus or the Android Opus decoder is unavailable). Continuing on this metered network will stream uncompressed PCM16 ($khz), using significantly more data. Allow PCM16 for this playback?",
                     ),
                 )
                 .setNegativeButton(tr("Скасувати", "Cancel"), null)

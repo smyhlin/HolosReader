@@ -331,6 +331,9 @@ class StressEditorActivity : Activity() {
                             adaptivePlan = plan.takeIf { flash == null },
                             flashSr = flash,
                             liveTransportPolicy = server.liveTransportPolicy(),
+                            onRoleSwitchPauseFrames = { frames ->
+                                if (!cancelled.get() && frames > 0) emit(FloatArray(frames))
+                            },
                             onPcm = emit,
                         )
                     }
@@ -393,7 +396,12 @@ class StressEditorActivity : Activity() {
             } catch (t: Throwable) {
                 runOnUiThread {
                     if (testPreview === request && !cancelled.get()) {
-                        Toast.makeText(this, tr("Помилка тесту: ${t.message}", "Test error: ${t.message}"), Toast.LENGTH_LONG).show()
+                        val msg = if (t is com.holos.reader.remote.ReaderApiException) {
+formatVoicePreviewError(t, ::tr)
+                        } else {
+                            tr("Помилка тесту: ${t.message ?: "невідома помилка"}", "Test error: ${t.message ?: "unknown error"}")
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     }
                 }
             } finally {

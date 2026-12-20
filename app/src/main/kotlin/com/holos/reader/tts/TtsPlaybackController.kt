@@ -1058,7 +1058,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 if (flashSr != null) flashSr.verify(it) else adaptivePlan?.verify(it, offline = false)
                 if (emotion != null && (it.emotion != emotion || primary != it.live.voice ||
                     !emotion.acceptsSelection(adaptivePlan, it.live.voice))) {
-                    throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+                    throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, errorCode = "emotion_recipe_changed")
                 }
                 if (narrationControl?.isActive == true) {
                     val controlCapability = if (paced != null) null else
@@ -1070,7 +1070,9 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                 }
             }
         } catch (error: Exception) {
-            if (emotion != null && (error as? ReaderApiException)?.problem == ReaderApiProblem.RECIPE_CHANGED &&
+            val apiErr = error as? ReaderApiException
+            if (emotion != null && apiErr?.problem == ReaderApiProblem.RECIPE_CHANGED &&
+                apiErr.errorCode == "emotion_recipe_changed" &&
                 isCurrent(gen, sessionCancel) && consentStillCurrent()) settings.markEmotionChanged(endpoint, emotion)
             fail(error)
             return
