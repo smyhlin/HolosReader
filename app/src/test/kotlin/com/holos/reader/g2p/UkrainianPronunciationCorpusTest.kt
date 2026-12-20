@@ -305,19 +305,19 @@ class UkrainianPronunciationCorpusTest {
 
     @Test
     fun bumpsCacheIdentityAndPreparationRevisionForNewNormalization() {
-        assertEquals(7, AudioCacheRecipe.CURRENT_RECIPE_VERSION)
-        assertEquals("uk-reader-stress-v3", READER_PREPARATION_REVISION)
-        val v7 = AudioCacheRecipe(
+        assertEquals(8, AudioCacheRecipe.CURRENT_RECIPE_VERSION)
+        assertEquals("uk-reader-stress-v4", READER_PREPARATION_REVISION)
+        val v8 = AudioCacheRecipe(
             recipeVersion = AudioCacheRecipe.CURRENT_RECIPE_VERSION,
             modelId = "holos_fp32",
             selectedVoice = "tetiana",
             adaptiveVoicesEnabled = false,
             speechSpeed = 1.0f,
         )
-        val v6 = v7.copy(recipeVersion = 6)
-        assertNotEquals(v6.cacheKeyHex(), v7.cacheKeyHex())
-        assertTrue(v6.cacheKeyHex().length == 24)
+        val v7 = v8.copy(recipeVersion = 7)
+        assertNotEquals(v7.cacheKeyHex(), v8.cacheKeyHex())
         assertTrue(v7.cacheKeyHex().length == 24)
+        assertTrue(v8.cacheKeyHex().length == 24)
     }
 
     @Test

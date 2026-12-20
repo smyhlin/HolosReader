@@ -106,7 +106,8 @@ data class AudioCacheRecipe(
         // v4 rendered every percentage with the same noun form.
         // v5 predates the Ukrainian calendar and cardinal narration changes.
         // v6 predates floor locative, day-month, and expiry month-year narration fixes (#228).
-        const val CURRENT_RECIPE_VERSION = 7
+        // v7 predates Unicode vulgar fraction / mixed-number narration fixes (#746).
+        const val CURRENT_RECIPE_VERSION = 8
         private const val HEX = "0123456789abcdef"
 
         /**

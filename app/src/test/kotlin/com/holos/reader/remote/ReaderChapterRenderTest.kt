@@ -498,6 +498,128 @@ class ReaderChapterRenderTest {
         assertEquals(defaultWav, cacheFor(overrides.snapshot.revision).find())
     }
 
+    @Test fun r746_mixedNumbersStayConsistentAcrossPlaySaveAndExcludeLegacyV3Cache() = temp { directory ->
+        val cases = listOf(
+            "Візьміть 1½ склянки води." to "Візьміть одна ціла одна друга склянки води.",
+            "Маса 2½ кг." to "Маса дві цілі одна друга кілограма.",
+            "2 ½ кг" to "дві цілі одна друга кілограма.",
+            "Темп 3¾." to "Темп три цілі три четвертих.",
+            "½" to "одна друга.",
+            "¼" to "одна четверта.",
+            "¾" to "три четвертих.",
+            "⅓" to "одна третя.",
+            "Частка 1/2." to "Частка один на два.",
+            "Дата 22/08/2025." to "Дата двадцять другого серпня дві тисячі двадцять п'ятого року.",
+        )
+        val fractionBlocks = cases.mapIndexed { idx, (raw, _) ->
+            ReaderBlock(idx, BlockType.PARAGRAPH, raw)
+        }
+
+        // Play segment preparation (same function used by ReaderApiV1)
+        for ((raw, expected) in cases) {
+            val segs = readerNarrationSegments(raw, maxPoints = 2000, stressify = { it })
+            assertEquals(listOf(expected), segs)
+            assertFalse("Residual fraction slash in $raw -> $segs", segs.any { '\u2044' in it || '/' in it })
+        }
+
+        // Save Audio request payload preparation (ReaderChapterJob)
+        val request = ReaderChapterJob(
+            chapterIndex = 3,
+            blocks = fractionBlocks,
+            speed = 1f,
+            capabilities = caps,
+            offline = offline,
+            stressify = { it },
+        )
+        val payload = request.body.decodeToString()
+        for ((_, expected) in cases) {
+            assertTrue("Save payload missing expected text: $expected\n$payload", payload.contains(expected))
+        }
+        assertFalse("Save payload contains residual fraction slash", '\u2044' in payload)
+        assertFalse("Save payload contains fused 1½ numerator", payload.contains("одинадцять"))
+
+        // Prepared-audio cache identity excludes stale uk-reader-stress-v3 recordings
+        assertEquals("uk-reader-stress-v4", READER_PREPARATION_REVISION)
+        val currentCache = ReaderChapterCache(directory, "fixture_book", 3, origin, 1f, fractionBlocks)
+        fun cachePrefixFor(revision: String): String {
+            val hash = MessageDigest.getInstance("SHA-256")
+            fun add(value: String) {
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                hash.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
+                hash.update(bytes)
+            }
+            add("reader-api-v1")
+            add(READER_PREPARED_TEXT_MODE)
+            add(revision)
+            add(origin.address)
+            add(1f.toString())
+            for (block in currentCache.spoken) {
+                add(block.index.toString())
+                add(block.text)
+            }
+            return "fixture_book_ch3_${hash.digest().readerHex().take(40)}"
+        }
+        val ids = fractionBlocks.map { it.index }
+        fun seedValidCache(prefix: String, tag: Char): File {
+            val wav = File(directory, "$prefix${tag.toString().repeat(40)}.wav")
+            val framesPerBlock = 240
+            val dataBytes = ids.size * framesPerBlock * 2
+            wav.writeBytes(
+                ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put("RIFF".toByteArray(Charsets.US_ASCII)).putInt(dataBytes + 36)
+                    put("WAVEfmt ".toByteArray(Charsets.US_ASCII)).putInt(16)
+                    putShort(1).putShort(1).putInt(24000).putInt(48000).putShort(2).putShort(16)
+                    put("data".toByteArray(Charsets.US_ASCII)).putInt(dataBytes)
+                }.array()
+            )
+            val idxText = ids.mapIndexed { i, id -> "$id\t${i * framesPerBlock}\t$framesPerBlock\n" }.joinToString("")
+            File(wav.path + ".idx").writeText(idxText)
+            File(wav.path + ".ready").writeText("version=2\nsampleRate=24000\ndataBytes=$dataBytes\nblockCount=${ids.size}\n")
+            assertNotNull("Seeded cache must be valid for OfflineAudioCache", OfflineAudioCache.validate(wav, ids))
+            return wav
+        }
+        val stalePrefix = cachePrefixFor("uk-reader-stress-v3")
+        val currentPrefix = cachePrefixFor("uk-reader-stress-v4")
+        assertNotEquals(stalePrefix, currentPrefix)
+        seedValidCache(stalePrefix, 'a')
+        assertNull("Stale v3 Save cache must not match v4 lookup", currentCache.find())
+        val freshWav = seedValidCache(currentPrefix, 'b')
+        assertEquals("Current v4 Save cache must match v4 lookup", freshWav, currentCache.find())
+    }
+
+    @Test fun r747_decimalRangesStayConsistentAcrossPlayAndSavePreparation() {
+        val cases = listOf(
+            "Значення 1,5–2,5." to "Значення одна ціла п'ять десятих: дві цілі п'ять десятих.",
+            "Значення 1.5-2.5." to "Значення одна ціла п'ять десятих: дві цілі п'ять десятих.",
+            "У межах 0,25 — 0,75." to "У межах нуль цілих двадцять п'ять сотих: нуль цілих сімдесят п'ять сотих.",
+            "0,5–2" to "нуль цілих п'ять десятих: два.",
+            "2–2,50" to "два: дві цілі п'ятдесят сотих.",
+            "10–20" to "десять: двадцять.",
+        )
+        val rangeBlocks = cases.mapIndexed { idx, (raw, _) ->
+            ReaderBlock(idx, BlockType.PARAGRAPH, raw)
+        }
+        for ((raw, expected) in cases) {
+            val segs = readerNarrationSegments(raw, maxPoints = 2000, stressify = { it })
+            assertEquals(listOf(expected), segs)
+            assertFalse("Split integer replaced decimal in $raw -> $segs", segs.any { "один," in it || "один." in it })
+        }
+        val request = ReaderChapterJob(
+            chapterIndex = 4,
+            blocks = rangeBlocks,
+            speed = 1f,
+            capabilities = caps,
+            offline = offline,
+            stressify = { it },
+        )
+        val payload = request.body.decodeToString()
+        for ((_, expected) in cases) {
+            assertTrue("Save payload missing expected decimal range: $expected\n$payload", payload.contains(expected))
+        }
+        assertFalse("Save payload contains split comma decimal", "один," in payload)
+        assertFalse("Save payload contains split point decimal", "один." in payload)
+    }
+
     private fun cache(directory: File, speed: Float = 1f, endpoint: ReaderOrigin = origin, source: List<ReaderBlock> = blocks) =
         ReaderChapterCache(directory, "fixture_book", 5, endpoint, speed, source)
 
