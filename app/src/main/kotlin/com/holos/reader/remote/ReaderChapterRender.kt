@@ -32,7 +32,7 @@ internal fun resolveOfflineAdaptivePlanForTransport(
 ): ReaderAdaptivePlan? {
     if (flashSr != null) return adaptivePlan
     if (liveTransportPolicy != LiveTransportPolicy.DATA_SAVER ||
-        networkCost != NetworkCost.METERED ||
+        networkCost == NetworkCost.UNMETERED_WIFI ||
         !deviceHasOpusDecoder
     ) {
         return adaptivePlan
@@ -923,11 +923,17 @@ internal class ReaderChapterRender(
             val serverSupportsOpus = offlineSupportsOggOpus(
                 capabilities, offline, effectiveCache.adaptivePlan, effectiveCache.flashSr,
             )
+            val finalCost = if (contextualStress != null) {
+                isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
+                    ?: networkCost()
+            } else {
+                cost
+            }
             val formatDecision = ReaderOpusNegotiator.chooseLiveFormat(
                 policy = transportPolicy(),
                 serverSupportsOpus = serverSupportsOpus,
                 deviceHasOpusDecoder = deviceHasOpusDecoder(),
-                networkCost = cost,
+                networkCost = finalCost,
             )
             val audioFormat = when (formatDecision) {
                 is LiveFormatDecision.Selected -> formatDecision.format

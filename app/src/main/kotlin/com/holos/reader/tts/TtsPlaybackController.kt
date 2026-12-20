@@ -2615,7 +2615,7 @@ internal fun resolveLiveAdaptivePlanForTransport(
 ): ReaderAdaptivePlan? {
     if (flashSr != null) return adaptivePlan
     if (liveTransportPolicy != LiveTransportPolicy.DATA_SAVER ||
-        networkCost != NetworkCost.METERED ||
+        networkCost == NetworkCost.UNMETERED_WIFI ||
         allowMeteredPcmFallback ||
         !deviceHasOpusDecoder
     ) {
