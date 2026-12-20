@@ -296,9 +296,10 @@ class LaneBSyncTest {
         val book = SyncBookRef("b1", "e".repeat(64), "Book", "Author", 0, 0)
         store.books[book.bookId] = book
 
-        // Queue 10 large annotations (~40 KiB each = ~400 KiB total), which exceeds the 256 KiB push batch cap.
-        val bigNote = "x".repeat(40_000)
-        for (i in 1..10) {
+        // Queue 14 valid annotations (~28 KiB each <= 32 KiB per-event limit, ~392 KiB total),
+        // which exceeds the 256 KiB aggregate push batch cap.
+        val bigNote = "x".repeat(28_000)
+        for (i in 1..14) {
             store.enqueueOutbox(
                 SyncOutboxEvent(
                     eventId = "ev-big-$i",

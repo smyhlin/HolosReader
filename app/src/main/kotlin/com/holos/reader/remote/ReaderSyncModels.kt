@@ -1,5 +1,6 @@
 package com.holos.reader.remote
 
+import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.util.BoundedJson
 import java.io.IOException
 import java.text.Normalizer
@@ -439,6 +440,30 @@ object SyncWireCodec {
         append(",\"excerpt\":").append(jsonStr(excerpt.take(256)))
         if (!locatorJson.isNullOrBlank()) append(",\"locatorJson\":").append(jsonStr(locatorJson))
         append('}')
+    }
+
+    /**
+     * Encodes a bookmark payload for the sync wire while preserving the full local locator in SQLite.
+     * If the final UTF-8 JSON exceeds [MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES], retries once without the
+     * optional HTML fragment (`anchorId`) so quote/context coordinates can still sync (#691).
+     */
+    fun encodeBookmarkPayloadForWire(
+        chapterIndex: Int,
+        blockIndex: Int,
+        excerpt: String,
+        locator: PublicationLocator?,
+    ): String {
+        val full = encodeBookmarkPayload(chapterIndex, blockIndex, excerpt, locator?.toJson())
+        if (isPayloadWithinServerLimit(full)) return full
+        if (locator != null && !locator.anchorId.isNullOrEmpty()) {
+            return encodeBookmarkPayload(
+                chapterIndex,
+                blockIndex,
+                excerpt,
+                locator.copy(anchorId = null).toJson(),
+            )
+        }
+        return full
     }
 
     fun encodeAnnotationPayload(
