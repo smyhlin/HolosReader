@@ -188,6 +188,7 @@ object UkrainianTextNormalizer {
         val one: String,
         val few: String,
         val many: String,
+        val genitiveSingular: String = few,
         val feminine: Boolean = false,
         val neuter: Boolean = false,
     ) {
@@ -207,17 +208,17 @@ object UkrainianTextNormalizer {
     private val MINUTE = CountedUnit("хвилина", "хвилини", "хвилин", feminine = true)
     private val SECOND = CountedUnit("секунда", "секунди", "секунд", feminine = true)
     private val HRYVNIA = CountedUnit("гривня", "гривні", "гривень", feminine = true)
-    private val DEGREE = CountedUnit("градус", "градуси", "градусів")
-    private val PERCENT = CountedUnit("відсоток", "відсотки", "відсотків")
+    private val DEGREE = CountedUnit("градус", "градуси", "градусів", genitiveSingular = "градуса")
+    private val PERCENT = CountedUnit("відсоток", "відсотки", "відсотків", genitiveSingular = "відсотка")
     private val NUMBER_UNITS = mapOf(
         "тис" to CountedUnit("тисяча", "тисячі", "тисяч", feminine = true),
-        "млн" to CountedUnit("мільйон", "мільйони", "мільйонів"),
-        "млрд" to CountedUnit("мільярд", "мільярди", "мільярдів"),
+        "млн" to CountedUnit("мільйон", "мільйони", "мільйонів", genitiveSingular = "мільйона"),
+        "млрд" to CountedUnit("мільярд", "мільярди", "мільярдів", genitiveSingular = "мільярда"),
         "ст" to CountedUnit("століття", "століття", "століть", neuter = true),
-        "км" to CountedUnit("кілометр", "кілометри", "кілометрів"),
-        "см" to CountedUnit("сантиметр", "сантиметри", "сантиметрів"),
-        "мм" to CountedUnit("міліметр", "міліметри", "міліметрів"),
-        "кг" to CountedUnit("кілограм", "кілограми", "кілограмів"),
+        "км" to CountedUnit("кілометр", "кілометри", "кілометрів", genitiveSingular = "кілометра"),
+        "см" to CountedUnit("сантиметр", "сантиметри", "сантиметрів", genitiveSingular = "сантиметра"),
+        "мм" to CountedUnit("міліметр", "міліметри", "міліметрів", genitiveSingular = "міліметра"),
+        "кг" to CountedUnit("кілограм", "кілограми", "кілограмів", genitiveSingular = "кілограма"),
         "год" to HOUR,
         "хв" to MINUTE,
         "сек" to SECOND,
@@ -227,6 +228,33 @@ object UkrainianTextNormalizer {
     private val RE_NUMBER_UNIT = Regex(
         """(?iu)(?<!\d)($UNARY_SIGN$AMOUNT)\s*(млрд|млн|год|сек|грн|км|см|мм|кг|хв|тис(?=\.)|ст(?=\.)|с(?=\.))(?![\p{L}\d])(\.)?"""
     )
+
+    private val VULGAR_FRACTIONS: Map<Char, Pair<Long, Long>> = mapOf(
+        '¼' to (1L to 4L),
+        '½' to (1L to 2L),
+        '¾' to (3L to 4L),
+        '⅐' to (1L to 7L),
+        '⅑' to (1L to 9L),
+        '⅒' to (1L to 10L),
+        '⅓' to (1L to 3L),
+        '⅔' to (2L to 3L),
+        '⅕' to (1L to 5L),
+        '⅖' to (2L to 5L),
+        '⅗' to (3L to 5L),
+        '⅘' to (4L to 5L),
+        '⅙' to (1L to 6L),
+        '⅚' to (5L to 6L),
+        '⅛' to (1L to 8L),
+        '⅜' to (3L to 8L),
+        '⅝' to (5L to 8L),
+        '⅞' to (7L to 8L),
+        '↉' to (0L to 3L),
+    )
+    private val RE_VULGAR_FRACTION = Regex("[¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞↉]")
+    private val RE_VULGAR_SUFFIX = Regex(
+        """^[ \u00A0\t]*(?:(°\s*[CcFfСс]?(?!\p{L})|[%‰]|[$€₴£¥₩₿])|((?iu:млрд|млн|год|сек|грн|км|см|мм|кг|хв|тис(?=\.)|ст(?=\.)|с(?=\.)))(?![\p{L}\d])(\.)?)"""
+    )
+    private val RE_SENTENCE_START_AFTER_DOT = Regex("""^[ \u00A0\t]+\p{Lu}""")
 
     private val ABBREVIATIONS = listOf(
         Regex("(?iu)(?<![\\p{L}])і т\\.\\s*д\\.") to "і так далі",
@@ -433,12 +461,14 @@ object UkrainianTextNormalizer {
         // 1. Preserve patriotyk Space inline `+` stress (e.g. "Му+дрого" -> "Му́дрого") BEFORE math `+`
         text = RE_INLINE_PLUS_STRESS.replace(text, "$1$ACUTE")
 
-        // 1b. Expand '№', '²', '³', '™' BEFORE NFKC (NFKC decomposes №->No, ²->2, ³->3, ™->TM)
+        // 1b. Expand '№', '²', '³', '™' and Unicode vulgar fractions BEFORE NFKC
+        // (NFKC decomposes №->No, ²->2, ³->3, ™->TM, and 1½->11⁄2 fusing the whole part with the numerator).
         text = text
             .replace("№", " номер ")
             .replace("²", " в квадраті ")
             .replace("³", " в кубі ")
             .replace("™", " торгова марка ")
+        text = expandVulgarFractions(text)
 
         // 2. NFKC normalization (matches spaces/patriotyk/HolosTTS/app.py), preserving combining acute
         text = Normalizer.normalize(text, Normalizer.Form.NFKC)
@@ -614,6 +644,138 @@ object UkrainianTextNormalizer {
             text += "."
         }
         return text
+    }
+
+    private fun expandVulgarFractions(text: String): String {
+        if (!RE_VULGAR_FRACTION.containsMatchIn(text)) return text
+        val out = StringBuilder(text.length + 32)
+        var cursor = 0
+        val matches = RE_VULGAR_FRACTION.findAll(text).toList()
+        for (match in matches) {
+            val fracIdx = match.range.first
+            if (fracIdx < cursor) continue
+            val (numerator, denominator) = VULGAR_FRACTIONS.getValue(text[fracIdx])
+
+            var start = fracIdx
+            var wholeStr: String? = null
+            var gapStart = fracIdx
+            while (gapStart > cursor && text[gapStart - 1] in " \u00A0\t") {
+                gapStart--
+            }
+            var digitStart = gapStart
+            while (digitStart > cursor && text[digitStart - 1] in '0'..'9') {
+                digitStart--
+            }
+            if (digitStart < gapStart) {
+                val hasGap = gapStart < fracIdx
+                val prev = text.getOrNull(digitStart - 1)
+                val prevPrev = text.getOrNull(digitStart - 2)
+                val blockedByContext = prev != null && (
+                    prev.isLetterOrDigit() || prev in ".,:/" ||
+                        (hasGap && prev in "-–—−" && prevPrev != null && prevPrev.isLetterOrDigit())
+                    )
+                if (!blockedByContext) {
+                    wholeStr = text.substring(digitStart, gapStart)
+                    start = digitStart
+                }
+            }
+
+            var prefixCurrency: String? = null
+            val beforeCurrency = text.getOrNull(start - 1)
+            if (beforeCurrency != null && beforeCurrency in "$€₴£¥₩₿") {
+                val beforeSym = text.getOrNull(start - 2)
+                if (start - 1 >= cursor && (beforeSym == null || !beforeSym.isLetterOrDigit())) {
+                    prefixCurrency = beforeCurrency.toString()
+                    start -= 1
+                }
+            }
+
+            var sign = ""
+            val beforeSign = text.getOrNull(start - 1)
+            if (beforeSign != null && beforeSign in "+±−-" && start - 1 >= cursor) {
+                val beforeSignPrev = text.getOrNull(start - 2)
+                if (beforeSignPrev == null || !beforeSignPrev.isLetterOrDigit()) {
+                    sign = beforeSign.toString()
+                    start -= 1
+                }
+            }
+
+            var end = fracIdx + 1
+            var suffixUnit = ""
+            val suffixMatch = RE_VULGAR_SUFFIX.find(text.substring(end))
+            if (suffixMatch != null) {
+                val symbolToken = suffixMatch.groupValues[1]
+                val unitToken = suffixMatch.groupValues[2]
+                val dot = suffixMatch.groupValues[3]
+                val isCurrencyToken = symbolToken.length == 1 && symbolToken[0] in "$€₴£¥₩₿"
+                if (!(isCurrencyToken && prefixCurrency != null)) {
+                    val consumedEnd = end + suffixMatch.range.last + 1
+                    val tail = text.substring(consumedEnd)
+                    val keepDot = dot.isNotEmpty() && (tail.isBlank() || RE_SENTENCE_START_AFTER_DOT.containsMatchIn(tail))
+                    suffixUnit = when {
+                        symbolToken.startsWith("°") -> when {
+                            symbolToken.endsWith("C", ignoreCase = true) || symbolToken.endsWith("С", ignoreCase = true) ->
+                                " ${DEGREE.genitiveSingular} Цельсія"
+                            symbolToken.endsWith("F", ignoreCase = true) ->
+                                " ${DEGREE.genitiveSingular} Фаренгейта"
+                            else -> " ${DEGREE.genitiveSingular}"
+                        }
+                        symbolToken == "%" -> " ${PERCENT.genitiveSingular}"
+                        symbolToken == "‰" -> " проміле"
+                        isCurrencyToken -> " ${currencyGenitiveSingular(symbolToken)}"
+                        else -> {
+                            val unit = NUMBER_UNITS.getValue(unitToken.lowercase())
+                            " ${unit.genitiveSingular}" + if (keepDot) "." else ""
+                        }
+                    }
+                    end = consumedEnd
+                }
+            }
+            if (prefixCurrency != null && suffixUnit.isEmpty()) {
+                suffixUnit = " ${currencyGenitiveSingular(prefixCurrency)}"
+            }
+
+            val fractionWords = UaNumericEngine.fraction(numerator, denominator).toNormalizerApostrophe()
+            val quantityWords = if (wholeStr != null) {
+                val whole = wholeStr.toLongOrNull()
+                if (whole != null) {
+                    val wholeWords = numberToWords(whole, feminine = true)
+                    val wholeLabel = pluralForm(whole, "ціла", "цілі", "цілих")
+                    "$wholeWords $wholeLabel $fractionWords"
+                } else {
+                    "${integerToWords(wholeStr)} цілих $fractionWords"
+                }
+            } else {
+                fractionWords
+            }
+
+            out.append(text, cursor, start)
+            val charBefore = out.lastOrNull()
+            if (charBefore != null && (charBefore.isLetterOrDigit() || charBefore in VULGAR_FRACTIONS)) {
+                out.append(' ')
+            }
+            out.append(spokenSign(sign))
+            out.append(quantityWords)
+            out.append(suffixUnit)
+            val charAfter = text.getOrNull(end)
+            if (charAfter != null && (charAfter.isLetterOrDigit() || charAfter in VULGAR_FRACTIONS)) {
+                out.append(' ')
+            }
+            cursor = end
+        }
+        out.append(text, cursor, text.length)
+        return out.toString()
+    }
+
+    private fun currencyGenitiveSingular(sym: String): String = when (sym) {
+        "$" -> "долара"
+        "€" -> "євро"
+        "₴" -> "гривні"
+        "£" -> "фунта"
+        "¥" -> "єни"
+        "₩" -> "вони"
+        "₿" -> "біткоїна"
+        else -> ""
     }
 
     private fun clockPart(value: Long, unit: CountedUnit): String =

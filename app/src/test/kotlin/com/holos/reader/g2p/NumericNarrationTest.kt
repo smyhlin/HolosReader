@@ -165,6 +165,93 @@ class NumericNarrationTest {
         assertTrue(withAdjacentAstral.contains(wave))
     }
 
+    @Test
+    fun preservesMixedNumbersAndStandaloneVulgarFractionsWithUnitAgreement() {
+        // Issue #746 exact fixtures (adjacent, spaced, following unit, standalone)
+        check("Візьміть 1½ склянки води.", "Візьміть одна ціла одна друга склянки води.")
+        check("Маса 2½ кг.", "Маса дві цілі одна друга кілограма.")
+        check("Маса 2 ½ кг.", "Маса дві цілі одна друга кілограма.")
+        check("Маса 2½ кг. Далі вода.", "Маса дві цілі одна друга кілограма. Далі вода.")
+        check("2½ кг", "дві цілі одна друга кілограма")
+        check("2 ½ кг", "дві цілі одна друга кілограма")
+        check("1½ склянки", "одна ціла одна друга склянки")
+        check("1\u00A0½ склянки", "одна ціла одна друга склянки")
+        check("2\t½", "дві цілі одна друга")
+        check("Темп 3¾.", "Темп три цілі три четвертих.")
+        check("1½", "одна ціла одна друга")
+        check("1½кг", "одна ціла одна друга кілограма")
+        check("0½", "нуль цілих одна друга")
+        check("12½", "дванадцять цілих одна друга")
+        check("21½", "двадцять одна ціла одна друга")
+        check("1¼½", "одна ціла одна четверта одна друга")
+
+        // Standalone vulgar fractions (including ½, ¼, ¾, ⅓ and full Unicode set)
+        val standalone = mapOf(
+            "½" to "одна друга",
+            "¼" to "одна четверта",
+            "¾" to "три четвертих",
+            "⅓" to "одна третя",
+            "⅔" to "дві третіх",
+            "⅕" to "одна п'ята",
+            "⅖" to "дві п'ятих",
+            "⅗" to "три п'ятих",
+            "⅘" to "чотири п'ятих",
+            "⅙" to "одна шоста",
+            "⅚" to "п'ять шостих",
+            "⅐" to "одна сьома",
+            "⅛" to "одна восьма",
+            "⅜" to "три восьмих",
+            "⅝" to "п'ять восьмих",
+            "⅞" to "сім восьмих",
+            "⅑" to "одна дев'ята",
+            "⅒" to "одна десята",
+            "↉" to "нуль третіх",
+        )
+        for ((glyph, expected) in standalone) {
+            check(glyph, expected)
+            val normalized = UkrainianTextNormalizer.normalize(glyph)
+            assertTrue("Leftover fraction slash in $glyph -> $normalized", '\u2044' !in normalized && '/' !in normalized)
+            assertEquals("Expected idempotent output for $glyph", normalized, UkrainianTextNormalizer.normalize(normalized))
+        }
+
+        // Units, percentages, degrees, currencies, signs
+        check("2½ км", "дві цілі одна друга кілометра")
+        check("1½ год.", "одна ціла одна друга години.")
+        check("1½ хв", "одна ціла одна друга хвилини")
+        check("1½ сек", "одна ціла одна друга секунди")
+        check("2½ грн.", "дві цілі одна друга гривні.")
+        check("1½%", "одна ціла одна друга відсотка")
+        check("1½‰", "одна ціла одна друга проміле")
+        check("−1½ °C", "мінус одна ціла одна друга градуса Цельсія")
+        check("2½°F", "дві цілі одна друга градуса Фаренгейта")
+        check("\$1½", "одна ціла одна друга долара")
+        check("2½₴", "дві цілі одна друга гривні")
+        check("−1½", "мінус одна ціла одна друга")
+        check("-2 ½", "мінус дві цілі одна друга")
+        check("+1½", "плюс одна ціла одна друга")
+        check("1-2½", "один-дві цілі одна друга")
+
+        // Neighboring dates, times, decimals, ratios must not fuse with a spaced fraction
+        check("22.08.2025 ½", "двадцять другого серпня дві тисячі двадцять п'ятого року одна друга")
+        check("2025-08-22 ½", "двадцять другого серпня дві тисячі двадцять п'ятого року одна друга")
+        check("12:30 ½", "дванадцять годин тридцять хвилин одна друга")
+        check("1,5 ½", "одна ціла п'ять десятих одна друга")
+        check("1/2 ½", "один на два одна друга")
+
+        // Verify no fused numerator, no residual fraction slash, and ASCII ratios/dates unchanged
+        for (sample in listOf("Візьміть 1½ склянки води.", "Маса 2½ кг.", "2 ½ кг", "Темп 3¾.", "½", "¼", "¾", "⅓")) {
+            val out = UkrainianTextNormalizer.normalize(sample)
+            assertTrue("Unexpected residual fraction slash in $out", '\u2044' !in out && '/' !in out)
+            assertTrue("Unexpected digit in $out", out.codePoints().noneMatch(Character::isDigit))
+            assertTrue("Unexpected fused 'одинадцять' in $out", !out.contains("одинадцять"))
+            assertTrue("Unexpected fused 'двадцять один' in $out", !out.contains("двадцять один"))
+            assertTrue("Unexpected fused 'тридцять три' in $out", !out.contains("тридцять три"))
+            assertEquals(out, UkrainianTextNormalizer.normalize(out))
+        }
+        check("Частка 1/2.", "Частка один на два.")
+        check("22/08/2025", "двадцять другого серпня дві тисячі двадцять п'ятого року")
+    }
+
     private fun check(input: String, expected: String) {
         assertEquals(input, expected, UkrainianTextNormalizer.normalize(input))
     }
