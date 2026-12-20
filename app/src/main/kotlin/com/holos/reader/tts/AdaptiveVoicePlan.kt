@@ -14,9 +14,21 @@ internal data class AdaptiveVoicePlan(
     data class Assignment(val model: TtsModelId, val voice: String)
 
     companion object {
+        fun playableLocalModels(context: Context, prefs: ReaderPreferences): List<TtsModelId> {
+            val downloaded = HolosModelManager.downloadedModels(context)
+            val liteRtHolos = TtsModelId.entries.firstOrNull {
+                (it != TtsModelId.SUPERTONIC_3) && LiteRtBundle.canSelect(context, prefs, it)
+            }
+            return if (liteRtHolos != null && downloaded.none { (it != TtsModelId.SUPERTONIC_3) }) {
+                listOf(liteRtHolos) + downloaded
+            } else {
+                downloaded
+            }
+        }
+
         fun capture(context: Context, prefs: ReaderPreferences): AdaptiveVoicePlan {
             val enabled = prefs.adaptiveVoicesEnabled
-            val models = if (enabled) HolosModelManager.downloadedModels(context) else emptyList()
+            val models = if (enabled) playableLocalModels(context, prefs) else emptyList()
             val assignments = VoiceRole.entries.mapNotNull { role ->
                 val model = prefs.roleModel(role)?.takeIf { it in models } ?: return@mapNotNull null
                 val voice = prefs.roleVoice(role) ?: return@mapNotNull null

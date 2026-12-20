@@ -352,7 +352,10 @@ class StressEditorActivity : Activity() {
                 }
                 lease.use { activeLease ->
                 if (cancelled.get()) return@execute
-                val engine = activeLease.engine
+                val adaptivePlan = com.holos.reader.tts.AdaptiveVoicePlan.capture(this, prefs)
+                com.holos.reader.tts.AdaptiveEngineSet.acquire(this, activeLease.engine, adaptivePlan).use { engineSet ->
+                val route = engineSet.route(com.holos.reader.tts.VoiceRole.NARRATOR)
+                val engine = route.engine
                 val pronounceEnglish = prefs.supertonicEnglishPronunciation
                 // Holos applies the supplied stressifier during synthesis. Supertonic takes
                 // text directly; retain Latin spans for its optional English routing.
@@ -361,9 +364,7 @@ class StressEditorActivity : Activity() {
                     pronounceEnglish && raw != norm -> stressifier.stressify(raw)
                     else -> stressed
                 }
-                val voice = prefs.selectedVoice?.takeIf {
-                    it.startsWith(com.holos.reader.tts.CustomVoiceLoader.CUSTOM_PREFIX) || it in engine.voices
-                } ?: "Speaker_84".takeIf { it in engine.voices } ?: engine.voices.firstOrNull()
+                val voice = route.voice ?: "Speaker_84".takeIf { it in engine.voices } ?: engine.voices.firstOrNull()
                 val flashSrLease = if (engine is HolosTtsEngine.Holos) HolosEngineHolder.acquireFlashSrLease(this) else null
                 try {
                 val flashSr = flashSrLease?.engine
@@ -386,6 +387,7 @@ class StressEditorActivity : Activity() {
                 }
                 } finally {
                     flashSrLease?.close()
+                }
                 }
                 }
             } catch (t: Throwable) {

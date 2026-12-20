@@ -97,7 +97,7 @@ internal class ReaderPrivateVoiceUi(
     private val activity: Activity,
     private val prefs: ReaderPreferences,
     private val chooseFile: () -> Unit,
-    private val refresh: () -> Unit,
+    private val refresh: (String?) -> Unit,
 ) {
     private val settings = ReaderServerSettings(activity)
     private var pending: ReaderServerSettings.VoiceEnrollmentSelection? = null
@@ -151,12 +151,13 @@ internal class ReaderPrivateVoiceUi(
         val endpoint = settings.resolveVoiceEnrollment(selection) ?: return notifyPickerSettingsChanged()
         val address = endpoint.origin.address
         val seconds = "${selection.capability.minSeconds}–${selection.capability.maxSeconds}"
+        val rates = "${selection.capability.minSampleRate}–${selection.capability.maxSampleRate} Hz"
         val key = UUID.randomUUID().toString().replace("-", "")
         UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
             .setTitle(tr("Надіслати зразок голосу?", "Send voice sample?"))
             .setMessage(tr(
-                "Моно WAV PCM 16 біт ($seconds с) буде надіслано на $address. Сервер створить і збереже вектор голосу. Надсилайте лише власний запис або запис, на використання якого маєте згоду.",
-                "The 16-bit mono PCM WAV ($seconds seconds) will be sent to $address. Your server will create and store a voice embedding. Upload your own recording or a recording you have permission to use.",
+                "Моно WAV PCM 16 біт ($seconds с, $rates) буде надіслано на $address. Сервер створить і збереже вектор голосу. Надсилайте лише власний запис або запис, на використання якого маєте згоду.",
+                "The 16-bit mono PCM WAV ($seconds seconds, $rates) will be sent to $address. Your server will create and store a voice embedding. Upload your own recording or a recording you have permission to use.",
             ))
             .setNegativeButton(tr("Скасувати", "Cancel"), null)
             .setPositiveButton(tr("Надіслати", "Upload")) { _, _ ->
@@ -186,17 +187,20 @@ internal class ReaderPrivateVoiceUi(
             notifyPickerSettingsChanged()
             return
         }
+        var enrolledId: String? = null
         transfer(
             endpoint = endpoint,
             message = tr("Читання файлу…", "Reading WAV…"),
             retry = { upload(endpoint, selection, uri, bound) },
             onConfirmedOrAbandoned = abandon,
             mayContinue = mayContinue,
+            capability = selection.capability,
+            enrolledVoiceIdProvider = { enrolledId },
         ) { api, cancel, progress ->
             val current = api.discover(cancel).voiceEnrollment ?: throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             if (current != selection.capability) throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE)
             bound.withSample(cancel, { readSample(uri, current.maxBytes, cancel) }) { sample ->
-                api.enrollVoice(bound.key, sample, current, cancel, mayContinue, progress)
+                enrolledId = api.enrollVoice(bound.key, sample, current, cancel, mayContinue, progress)
             }
             tr("Власний голос додано.", "Your voice was added.")
         }
@@ -265,7 +269,7 @@ internal class ReaderPrivateVoiceUi(
         transfer?.dialog?.dismiss()
     }
 
-    private fun refreshCatalogOnly(endpoint: ReaderServerSettings.Endpoint, confirmedMessage: String?) {
+    private fun refreshCatalogOnly(endpoint: ReaderServerSettings.Endpoint, confirmedMessage: String?, enrolledVoiceId: String? = null) {
         if (closed || activeTransfer != null || !settings.isAllowed(endpoint)) return
         val transfer = Transfer { settings.isAllowed(endpoint) }
         activeTransfer = transfer
@@ -301,7 +305,7 @@ internal class ReaderPrivateVoiceUi(
                 if (transfer.isCancelled || !settings.isAllowed(endpoint)) return@runOnUiThread
                 result.onSuccess { caps ->
                     if (settings.saveTested(endpoint, caps, endpoint)) {
-                        refresh()
+                        refresh(null)
                         notify(confirmedMessage ?: tr("Каталог голосів оновлено.", "Voice catalog refreshed."))
                     }
                 }.onFailure {
@@ -311,7 +315,7 @@ internal class ReaderPrivateVoiceUi(
         }, "ReaderPrivateVoiceRefresh").start()
     }
 
-    private fun showRefreshOnlyRetryDialog(endpoint: ReaderServerSettings.Endpoint, confirmedMessage: String?) {
+    private fun showRefreshOnlyRetryDialog(endpoint: ReaderServerSettings.Endpoint, confirmedMessage: String?, enrolledVoiceId: String? = null) {
         val header = confirmedMessage?.let { "$it\n\n" }.orEmpty()
         UiTheme.showThemedDialog(UiTheme.dialogBuilder(activity, prefs.theme)
             .setMessage(
@@ -322,7 +326,7 @@ internal class ReaderPrivateVoiceUi(
             )
             .setNegativeButton(tr("Закрити", "Close"), null)
             .setPositiveButton(tr("Оновити каталог", "Refresh catalog")) { _, _ ->
-                refreshCatalogOnly(endpoint, confirmedMessage)
+                refreshCatalogOnly(endpoint, confirmedMessage, enrolledVoiceId)
             }, prefs.theme)
     }
 
@@ -332,6 +336,8 @@ internal class ReaderPrivateVoiceUi(
         retry: (() -> Unit)? = null,
         onConfirmedOrAbandoned: () -> Unit = {},
         mayContinue: () -> Boolean = { settings.isAllowed(endpoint) },
+        capability: ReaderVoiceEnrollment? = null,
+        enrolledVoiceIdProvider: () -> String? = { null },
         send: (ReaderApiV1, ReaderRequestCancellation, (Int, Int) -> Unit) -> String,
     ) {
         if (closed || activeTransfer != null || !mayContinue()) {
@@ -394,13 +400,13 @@ internal class ReaderPrivateVoiceUi(
                     is PrivateVoiceMutationOutcome.Completed -> {
                         onConfirmedOrAbandoned()
                         if (settings.saveTested(endpoint, outcome.capabilities, endpoint)) {
-                            refresh()
+                            refresh(null)
                             notify(outcome.message)
                         }
                     }
                     is PrivateVoiceMutationOutcome.ConfirmedRefreshFailed -> {
                         onConfirmedOrAbandoned()
-                        showRefreshOnlyRetryDialog(endpoint, outcome.message)
+                        showRefreshOnlyRetryDialog(endpoint, outcome.message, enrolledVoiceIdProvider())
                     }
                     is PrivateVoiceMutationOutcome.MutationFailed -> {
                         val failure = outcome.error
@@ -435,13 +441,22 @@ internal class ReaderPrivateVoiceUi(
         }, "ReaderPrivateVoice").start()
     }
 
-    private fun errorDetail(failure: Throwable): String = when ((failure as? ReaderApiException)?.httpStatus) {
+    private fun errorDetail(failure: Throwable, capability: ReaderVoiceEnrollment? = null): String = when ((failure as? ReaderApiException)?.httpStatus) {
         401, 403 -> tr("Сервер відхилив доступ. Перевірте токен.", "The server denied access. Check the access token.")
         409 -> tr("Сервер відхилив повтор або вичерпано ліміт голосів.", "The server rejected this retry or its private voice limit was reached.")
         410 -> tr("Цей голос уже видалено. Виберіть WAV знову.", "That voice was already deleted. Pick a WAV again.")
         413 -> tr("Файл перевищує ліміт сервера.", "The file exceeds the server’s size limit.")
-        422 -> tr("Потрібен справний моно WAV PCM 16 біт у межах тривалості сервера.",
-            "Choose a valid 16-bit mono PCM WAV within the server’s duration limit.")
+        422 -> if (capability != null) {
+            val sec = "${capability.minSeconds}–${capability.maxSeconds}"
+            val hz = "${capability.minSampleRate}–${capability.maxSampleRate} Hz"
+            tr(
+                "Потрібен справний моно WAV PCM 16 біт ($sec с, $hz).",
+                "Choose a valid 16-bit mono PCM WAV ($sec seconds, $hz).",
+            )
+        } else {
+            tr("Потрібен справний моно WAV PCM 16 біт у межах тривалості й частоти сервера.",
+                "Choose a valid 16-bit mono PCM WAV within the server’s duration and sample-rate limits.")
+        }
         503 -> tr("Сервер обробляє інший голос. Повторіть.", "The server is processing another voice. Try again.")
         else -> tr("Не вдалося оновити власні голоси. Перевірте сервер і повторіть.",
             "Could not update private voices. Check the server and try again.")
