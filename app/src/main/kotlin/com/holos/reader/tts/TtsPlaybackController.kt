@@ -102,6 +102,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         val blockIndex: Int,
         val startFrame: Long,
         val text: String,
+        val liveTiming: LiveBlockTimingHolder? = null,
     )
 
     private val appContext: Context = context.applicationContext
@@ -1078,7 +1079,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
 
         val queue = LinkedBlockingQueue<PlaybackPacket>(48)
         val blockSpeechFrames = ConcurrentHashMap<Int, Long>()
-        val liveBlockTimings = ConcurrentHashMap<Int, BlockTimingTrack>()
+        val occurrenceCounter = AtomicLong(0L)
+        val activeProducerTiming = java.util.concurrent.atomic.AtomicReference<LiveBlockTimingHolder?>(null)
         val effectiveLivePlan = if (paced != null) adaptivePlan else resolveLiveAdaptivePlanForTransport(
             capabilities = capabilities,
             adaptivePlan = adaptivePlan,
@@ -1117,6 +1119,11 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     abLoopBounds = { abLoopStart to abLoopEnd },
                     streamBlock = block@{ blockIdx, block, feed, setPauseMs ->
                         activeStreamBlockIndex.set(blockIdx)
+                        val occurrenceTiming = LiveBlockTimingHolder(
+                            occurrenceId = occurrenceCounter.incrementAndGet(),
+                            blockIndex = blockIdx,
+                        )
+                        activeProducerTiming.set(occurrenceTiming)
                         if (paced != null && emotion != null) {
                             if (!awaitUnpaused(gen, sessionCancel)) return@block false
                             // R348: Enforce Data Saver before preparing or streaming PCM-only emotionPreparedBlock Play.
@@ -1215,7 +1222,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 } else null,
                                 onLiveBlockTiming = { track ->
                                     if (isCurrent(gen, sessionCancel)) {
-                                        liveBlockTimings[blockIdx] = track.copy(blockId = blockIdx)
+                                        occurrenceTiming.track = track.copy(blockId = blockIdx)
                                     }
                                 },
                                 onPcm = feed,
@@ -1223,25 +1230,29 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         }
                     },
                     onAudio = { blockIdx, samples ->
+                        val holder = activeProducerTiming.get()?.takeIf { it.blockIndex == blockIdx }
                         if (isCurrent(gen, sessionCancel)) {
                             genCounters.producedFrames.addAndGet(samples.size.toLong())
                             producedSamplesAtomic.addAndGet(samples.size.toLong())
                         }
-                        offerBlocking(queue, PlaybackPacket.Audio(blockIdx, samples), gen, sessionCancel)
+                        offerBlocking(queue, PlaybackPacket.Audio(blockIdx, samples, holder), gen, sessionCancel)
                     },
                     onBlockComplete = { blockIdx, speechFrames, pause ->
+                        val holder = activeProducerTiming.get()?.takeIf { it.blockIndex == blockIdx }
                         if (isCurrent(gen, sessionCancel)) {
                             genCounters.producedFrames.addAndGet(pause.size.toLong())
                             producedSamplesAtomic.addAndGet(pause.size.toLong())
                         }
-                        offerBlocking(queue, PlaybackPacket.Audio(blockIdx, pause), gen, sessionCancel)
+                        offerBlocking(queue, PlaybackPacket.Audio(blockIdx, pause, holder), gen, sessionCancel)
                         offerBlocking(queue, PlaybackPacket.BlockEnd(blockIdx, speechFrames), gen, sessionCancel)
+                        activeProducerTiming.compareAndSet(holder, null)
                     },
                     onChapterEnd = { offerBlocking(queue, PlaybackPacket.ChapterEnd, gen, sessionCancel) },
                 )
             } catch (error: Exception) {
                 fail(error)
             } finally {
+                activeProducerTiming.set(null)
                 if (TtsDiagnostics.ENABLED) TtsDiagnostics.leave()
             }
         }, "ReaderRemoteProducer")
@@ -1251,7 +1262,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             prebufferMs = 1200,
             recoverFromStarvation = true,
             playingLabel = AppStrings.t(appContext, "Віддалене озвучення…", "Remote narration…"),
-            liveBlockTimings = liveBlockTimings,
             onConsumerStopped = request::disconnect,
         )
     }
@@ -1426,7 +1436,6 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
         recoverFromStarvation: Boolean = false,
         playingLabel: String,
         chapterTiming: ValidatedChapterTiming? = null,
-        liveBlockTimings: ConcurrentHashMap<Int, BlockTimingTrack>? = null,
         onProducerNotStarted: (() -> Unit)? = null,
         onConsumerStopped: (() -> Unit)? = null,
     ) {
@@ -1503,6 +1512,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             val pendingMarkers = ConcurrentLinkedQueue<BlockMarker>()
             val syncRunning = AtomicBoolean(true)
             var lastEnqueuedBlock = -1
+            var lastEnqueuedLiveTiming: LiveBlockTimingHolder? = null
             var totalFramesWritten = 0L
             var drainResult = AudioDrainResult.STOPPED
             var outputWriteFailed = false
@@ -1614,7 +1624,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                         if (cm != null) {
                             val elapsed = (playedFrames - cm.startFrame).coerceAtLeast(0L)
                             val timedTrack = chapterTiming?.blocksById?.get(cm.blockIndex)
-                                ?: liveBlockTimings?.get(cm.blockIndex)
+                                ?: cm.liveTiming?.track
                             activeTimingSourceValue = TimingSource.forTrack(timedTrack, currentTimeline.isNotEmpty())
                             if (timedTrack != null) {
                                 val resolved = PlaybackTimingResolver.resolveAtBlockElapsed(timedTrack, cm.blockIndex, elapsed)
@@ -1652,6 +1662,8 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     }
                 }
                 } finally {
+                    currentMarker = null
+                    pendingMarkers.clear()
                     if (TtsDiagnostics.ENABLED) TtsDiagnostics.leave()
                 }
             }, "HolosSync")
@@ -1721,10 +1733,12 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
 
             fun writeAudioPacket(ap: PlaybackPacket.Audio, laterPrefillFrames: Int = 0): Boolean {
                 if (!isCurrent(gen, sessionCancel)) return false
-                if (ap.blockIndex != lastEnqueuedBlock) {
+                val isNewOccurrence = ap.liveTiming != null && ap.liveTiming !== lastEnqueuedLiveTiming
+                if (ap.blockIndex != lastEnqueuedBlock || isNewOccurrence) {
                     lastEnqueuedBlock = ap.blockIndex
+                    lastEnqueuedLiveTiming = ap.liveTiming
                     val txt = blocks.getOrNull(ap.blockIndex)?.text.orEmpty()
-                    pendingMarkers.add(BlockMarker(ap.blockIndex, totalFramesWritten, txt))
+                    pendingMarkers.add(BlockMarker(ap.blockIndex, totalFramesWritten, txt, ap.liveTiming))
                     if (isCurrent(gen, sessionCancel)) {
                         queuedNextBlockAtomic.set(pendingMarkers.peek()?.blockIndex ?: -1)
                     }
@@ -1798,7 +1812,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                 return false
                             }
                         }
-                        is PlaybackPacket.BlockEnd -> lastEnqueuedBlock = -1
+                        is PlaybackPacket.BlockEnd -> {
+                            lastEnqueuedBlock = -1
+                            lastEnqueuedLiveTiming = null
+                        }
                         PlaybackPacket.ChapterEnd -> Unit
                     }
                 }
@@ -1881,7 +1898,10 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                                     playbackStarted = playbackStarted,
                                     prebuffer = prebuffer,
                                     flushPrebuffer = { flushPrebuffer() },
-                                    resetLastEnqueuedBlock = { lastEnqueuedBlock = -1 },
+                                    resetLastEnqueuedBlock = {
+                                        lastEnqueuedBlock = -1
+                                        lastEnqueuedLiveTiming = null
+                                    },
                                 )
                             ) break
                             val underruns = try { track.underrunCount } catch (_: Throwable) { legacyUnderruns }
@@ -1947,6 +1967,7 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
                     sync.interrupt()
                     try { sync.join(120) } catch (_: Exception) {}
                 }
+                pendingMarkers.clear()
                 trackOwner.releaseOwnership(track, if (syncStarted) sync else null)
                 try {
                     track.pause()

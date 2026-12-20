@@ -10,6 +10,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -1285,5 +1286,357 @@ class PcmConsumerUnderrunAndLifecycleTest {
         assertArrayEquals(expectedPcm.toFloatArray(), sink.snapshotSamples(), 0f)
         // Only one marker for pass 1 (at 0) and one for pass 2 (at pass1Total).
         assertEquals(listOf(0 to 0L, 0 to pass1Total), markers)
+    }
+
+    private data class CapturedLiveMarker(
+        val blockIndex: Int,
+        val startFrame: Long,
+        val liveTiming: LiveBlockTimingHolder?,
+    )
+
+    private fun runDelayedAbRepeatTimingScenario(
+        pass2FinalTrack: (blockIdx: Int, speechFrames: Long) -> BlockTimingTrack,
+    ) {
+        val sampleRate = 24_000
+        val speechFrames = 36_000
+        val pauseFrames = 6_240
+        val stride = (speechFrames + pauseFrames).toLong()
+        val blocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "Перше речення абзацу А."),
+            ReaderBlock(1, BlockType.PARAGRAPH, "Абзац Б у циклі."),
+        )
+        val queue = LinkedBlockingQueue<PlaybackPacket>(48)
+        val markerQueue = ConcurrentLinkedQueue<CapturedLiveMarker>()
+        val pass1Block0Enqueued = CountDownLatch(1)
+        val pass2Block0Seeded = CountDownLatch(1)
+        val releasePass2Response = CountDownLatch(1)
+        val pass2Block0Delivered = CountDownLatch(1)
+        val activeGen = AtomicLong(1L)
+        val sessionCancel = AtomicBoolean(false)
+        val pauseLock = ReentrantLock()
+        val occurrenceCounter = AtomicLong(0L)
+        var activeProducerTiming: LiveBlockTimingHolder? = null
+        val sink = FakeAudioTrackSink()
+        val consumer = PcmConsumerEngine(
+            sink = sink,
+            sampleRate = sampleRate,
+            prebufferMs = 1_200,
+            recoverFromStarvation = true,
+            queue = queue,
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = sessionCancel,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseLock.newCondition(),
+            counters = GenerationCounters(),
+            pollTimeoutMs = 10L,
+            waitForDrainPoll = { sink.advanceHead(sink.totalWritten) },
+            onLiveBlockMarker = { blockIdx, startFrame, timing ->
+                markerQueue.add(CapturedLiveMarker(blockIdx, startFrame, timing))
+                if (blockIdx == 0 && timing?.occurrenceId == 1L) {
+                    pass1Block0Enqueued.countDown()
+                }
+            },
+        )
+
+        var block0Passes = 0
+        val producer = Thread {
+            try {
+                RemoteLiveBlockRunner.run(
+                    generation = 1L,
+                    isCurrent = { !sessionCancel.get() && activeGen.get() == 1L },
+                    consentStillCurrent = { true },
+                    cancel = ReaderRequestCancellation { sessionCancel.get() },
+                    blocks = blocks,
+                    startIdx = 0,
+                    sampleRate = sampleRate,
+                    abLoopBounds = { if (block0Passes < 2) 0 to 1 else -1 to -1 },
+                    streamBlock = { blockIdx, _, feed, setPauseMs ->
+                        setPauseMs(pauseFrames * 1000 / sampleRate)
+                        val holder = LiveBlockTimingHolder(occurrenceCounter.incrementAndGet(), blockIdx)
+                        activeProducerTiming = holder
+                        // Seed block-only before response arrives, matching ReaderApiV1.kt:413-421.
+                        holder.track = BlockTimingTrack(blockIdx, TimingGranularity.BLOCK, 0L, 0L, emptyList())
+                        if (blockIdx == 0) {
+                            block0Passes++
+                            if (block0Passes == 1) {
+                                holder.track = BlockTimingTrack(
+                                    blockId = 0,
+                                    granularity = TimingGranularity.SENTENCE,
+                                    startFrame = 0L,
+                                    speechFrames = speechFrames.toLong(),
+                                    spans = listOf(TimedTextSpan(0, 4, 0L, speechFrames.toLong())),
+                                )
+                            } else {
+                                pass2Block0Seeded.countDown()
+                                assertTrue("Timed out releasing pass 2 response", releasePass2Response.await(3, TimeUnit.SECONDS))
+                                holder.track = pass2FinalTrack(blockIdx, speechFrames.toLong())
+                                pass2Block0Delivered.countDown()
+                            }
+                        } else {
+                            holder.track = BlockTimingTrack(
+                                blockId = 1,
+                                granularity = TimingGranularity.SENTENCE,
+                                startFrame = 0L,
+                                speechFrames = speechFrames.toLong(),
+                                spans = listOf(TimedTextSpan(0, 5, 0L, speechFrames.toLong())),
+                            )
+                        }
+                        repeat(6) { chunkIdx ->
+                            feed(uniquePcm(blockIdx * 1000 + chunkIdx * 6_000, 6_000))
+                        }
+                        true
+                    },
+                    onAudio = { idx, samples ->
+                        val holder = activeProducerTiming?.takeIf { it.blockIndex == idx }
+                        queue.put(PlaybackPacket.Audio(idx, samples, holder))
+                    },
+                    onBlockComplete = { idx, frames, pause ->
+                        val holder = activeProducerTiming?.takeIf { it.blockIndex == idx }
+                        queue.put(PlaybackPacket.Audio(idx, pause, holder))
+                        queue.put(PlaybackPacket.BlockEnd(idx, frames))
+                        if (activeProducerTiming === holder) activeProducerTiming = null
+                    },
+                    onChapterEnd = { queue.put(PlaybackPacket.ChapterEnd) },
+                )
+            } finally {
+                activeProducerTiming = null
+            }
+        }
+
+        val consumerThread = Thread { consumer.runLoop() }.apply { start() }
+        producer.start()
+
+        var currentMarker: CapturedLiveMarker? = null
+        fun resolveAt(playedFrame: Long): Pair<ActiveHighlight?, TimingSource> {
+            while (true) {
+                val head = markerQueue.peek() ?: break
+                if (playedFrame > head.startFrame) {
+                    currentMarker = markerQueue.poll()
+                } else {
+                    break
+                }
+            }
+            val cm = currentMarker ?: return null to TimingSource.BLOCK_ONLY
+            val track = cm.liveTiming?.track
+            val elapsed = (playedFrame - cm.startFrame).coerceAtLeast(0L)
+            return PlaybackTimingResolver.resolveAtBlockElapsed(track, cm.blockIndex, elapsed) to
+                TimingSource.forTrack(track, hasEstimatedTimeline = true)
+        }
+
+        assertTrue("Expected pass 1 block 0 marker", pass1Block0Enqueued.await(3, TimeUnit.SECONDS))
+        // Head frame 12,000 before requesting pass 2 of block 0.
+        val (h12, s12) = resolveAt(12_000L)
+        assertEquals(0, h12?.wordStart)
+        assertEquals(4, h12?.wordEnd)
+        assertEquals(TimingSource.VALIDATED_SENTENCE, s12)
+
+        // Wait until pass 2 of block 0 has been requested and pre-seeded with block-only timing.
+        assertTrue("Expected pass 2 block 0 seed", pass2Block0Seeded.await(3, TimeUnit.SECONDS))
+        val (h14, s14) = resolveAt(14_400L)
+        assertEquals("Audible pass 1 must stay [0,4) while pass 2 is block-only pending", 0, h14?.wordStart)
+        assertEquals(4, h14?.wordEnd)
+        assertEquals(TimingSource.VALIDATED_SENTENCE, s14)
+
+        // Release pass 2 response with its own final timing while head is still in pass 1.
+        releasePass2Response.countDown()
+        assertTrue("Expected pass 2 delivery", pass2Block0Delivered.await(3, TimeUnit.SECONDS))
+        val (h16, s16) = resolveAt(16_800L)
+        assertEquals("Audible pass 1 must stay [0,4) after pass 2 updates its own holder", 0, h16?.wordStart)
+        assertEquals(4, h16?.wordEnd)
+        assertEquals(TimingSource.VALIDATED_SENTENCE, s16)
+
+        producer.join(3_000)
+        consumerThread.join(3_000)
+        assertEquals(AudioDrainResult.DRAINED, consumer.drainResult)
+        assertEquals(stride * 4L, consumer.totalFramesWritten) // A, B, A, B
+
+        // Advance head to pass 2 of block 0 and verify it uses its own timing track.
+        val expectedPass2Track = pass2FinalTrack(0, speechFrames.toLong())
+        val (hPass2, sPass2) = resolveAt(stride * 2L + 12_000L)
+        if (expectedPass2Track.granularity == TimingGranularity.SENTENCE) {
+            assertEquals(2, hPass2?.wordStart)
+            assertEquals(8, hPass2?.wordEnd)
+            assertEquals(TimingSource.VALIDATED_SENTENCE, sPass2)
+        } else {
+            assertEquals(null, hPass2?.wordStart)
+            assertEquals(null, hPass2?.wordEnd)
+            assertEquals(TimingSource.BLOCK_ONLY, sPass2)
+        }
+    }
+
+    @Test
+    fun liveAbLoopKeepsAudibleSentenceWhenNextPassIsPendingAndAppliesDifferentSpansNextPass() {
+        runDelayedAbRepeatTimingScenario { blockIdx, speechFrames ->
+            BlockTimingTrack(
+                blockId = blockIdx,
+                granularity = TimingGranularity.SENTENCE,
+                startFrame = 0L,
+                speechFrames = speechFrames,
+                spans = listOf(TimedTextSpan(2, 8, 0L, speechFrames)),
+            )
+        }
+    }
+
+    @Test
+    fun liveAbLoopKeepsAudibleSentenceWhenNextPassDowngradesToBlockOnly() {
+        runDelayedAbRepeatTimingScenario { blockIdx, speechFrames ->
+            BlockTimingTrack(
+                blockId = blockIdx,
+                granularity = TimingGranularity.BLOCK,
+                startFrame = 0L,
+                speechFrames = speechFrames,
+                spans = emptyList(),
+            )
+        }
+    }
+
+    @Test
+    fun liveAbLoopRepeatedPassesClearAndCancelKeepTimingRetentionBounded() {
+        val sampleRate = 24_000
+        val speechFrames = 12_000
+        val pauseFrames = 6_240
+        val blocks = listOf(
+            ReaderBlock(0, BlockType.PARAGRAPH, "Абзац нуль."),
+            ReaderBlock(1, BlockType.PARAGRAPH, "Абзац один."),
+            ReaderBlock(2, BlockType.PARAGRAPH, "Абзац два після циклу."),
+        )
+        val queue = LinkedBlockingQueue<PlaybackPacket>(48)
+        val pendingMarkers = ConcurrentLinkedQueue<CapturedLiveMarker>()
+        val seenOccurrenceIds = ArrayList<Long>()
+        var maxRetained = 0
+        var currentMarker: CapturedLiveMarker? = null
+        val activeGen = AtomicLong(1L)
+        val sessionCancel = AtomicBoolean(false)
+        val pauseLock = ReentrantLock()
+        val occurrenceCounter = AtomicLong(0L)
+        var activeProducerTiming: LiveBlockTimingHolder? = null
+        val sink = FakeAudioTrackSink()
+
+        fun advanceAndBoundMarkers(playedFrame: Long) {
+            while (true) {
+                val head = pendingMarkers.peek() ?: break
+                if (playedFrame > head.startFrame) {
+                    currentMarker = pendingMarkers.poll()
+                } else {
+                    break
+                }
+            }
+            val retained = pendingMarkers.size + (if (currentMarker != null) 1 else 0)
+            if (retained > maxRetained) maxRetained = retained
+        }
+
+        val consumer = PcmConsumerEngine(
+            sink = sink,
+            sampleRate = sampleRate,
+            prebufferMs = 1_200,
+            recoverFromStarvation = true,
+            queue = queue,
+            gen = 1L,
+            activeGen = activeGen,
+            sessionCancel = sessionCancel,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseLock.newCondition(),
+            counters = GenerationCounters(),
+            pollTimeoutMs = 10L,
+            waitForDrainPoll = { sink.advanceHead(sink.totalWritten) },
+            onLiveBlockMarker = { blockIdx, startFrame, timing ->
+                if (timing != null) seenOccurrenceIds.add(timing.occurrenceId)
+                pendingMarkers.add(CapturedLiveMarker(blockIdx, startFrame, timing))
+                // Simulate sync thread advancing to the newest written start frame.
+                advanceAndBoundMarkers(startFrame + 1L)
+            },
+        )
+
+        var block0Passes = 0
+        val producer = Thread {
+            try {
+                RemoteLiveBlockRunner.run(
+                    generation = 1L,
+                    isCurrent = { !sessionCancel.get() && activeGen.get() == 1L },
+                    consentStillCurrent = { true },
+                    cancel = ReaderRequestCancellation { sessionCancel.get() },
+                    blocks = blocks,
+                    startIdx = 0,
+                    sampleRate = sampleRate,
+                    abLoopBounds = { if (block0Passes < 20) 0 to 1 else -1 to -1 },
+                    streamBlock = { blockIdx, _, feed, setPauseMs ->
+                        setPauseMs(pauseFrames * 1000 / sampleRate)
+                        val holder = LiveBlockTimingHolder(occurrenceCounter.incrementAndGet(), blockIdx)
+                        holder.track = BlockTimingTrack(
+                            blockId = blockIdx,
+                            granularity = TimingGranularity.SENTENCE,
+                            startFrame = 0L,
+                            speechFrames = speechFrames.toLong(),
+                            spans = listOf(TimedTextSpan(0, 4, 0L, speechFrames.toLong())),
+                        )
+                        activeProducerTiming = holder
+                        if (blockIdx == 0) block0Passes++
+                        feed(uniquePcm(holder.occurrenceId.toInt() * 10, speechFrames))
+                        true
+                    },
+                    onAudio = { idx, samples ->
+                        val holder = activeProducerTiming?.takeIf { it.blockIndex == idx }
+                        queue.put(PlaybackPacket.Audio(idx, samples, holder))
+                    },
+                    onBlockComplete = { idx, frames, pause ->
+                        val holder = activeProducerTiming?.takeIf { it.blockIndex == idx }
+                        queue.put(PlaybackPacket.Audio(idx, pause, holder))
+                        queue.put(PlaybackPacket.BlockEnd(idx, frames))
+                        if (activeProducerTiming === holder) activeProducerTiming = null
+                    },
+                    onChapterEnd = { queue.put(PlaybackPacket.ChapterEnd) },
+                )
+            } finally {
+                activeProducerTiming = null
+            }
+        }
+        producer.start()
+        consumer.runLoop()
+        producer.join(3_000)
+
+        assertEquals(AudioDrainResult.DRAINED, consumer.drainResult)
+        assertEquals(41, seenOccurrenceIds.size) // 20 x (block 0, block 1) + block 2 after clearing repeat
+        assertEquals((1L..41L).toList(), seenOccurrenceIds)
+        assertTrue("Retained timing holders must stay bounded, got $maxRetained", maxRetained <= 4)
+        assertEquals(0, pendingMarkers.size)
+        assertEquals(2, currentMarker?.blockIndex)
+        assertEquals(41L, currentMarker?.liveTiming?.occurrenceId)
+
+        // Cancellation / seek fence drops queued packets and clears producer/marker references.
+        val cancelActiveGen = AtomicLong(2L)
+        val cancelFlag = AtomicBoolean(false)
+        val cancelQueue = LinkedBlockingQueue<PlaybackPacket>(8)
+        val cancelMarkers = ConcurrentLinkedQueue<CapturedLiveMarker>()
+        val cancelSink = FakeAudioTrackSink()
+        val cancelHolder = LiveBlockTimingHolder(99L, 0)
+        cancelQueue.put(PlaybackPacket.Audio(0, uniquePcm(1, 6_000), cancelHolder))
+        val cancelConsumer = PcmConsumerEngine(
+            sink = cancelSink,
+            sampleRate = sampleRate,
+            prebufferMs = 1_200,
+            recoverFromStarvation = false,
+            queue = cancelQueue,
+            gen = 2L,
+            activeGen = cancelActiveGen,
+            sessionCancel = cancelFlag,
+            pausedFlag = AtomicBoolean(false),
+            pauseLock = pauseLock,
+            pauseChanged = pauseLock.newCondition(),
+            counters = GenerationCounters(),
+            pollTimeoutMs = 10L,
+            onLiveBlockMarker = { blockIdx, startFrame, timing ->
+                cancelMarkers.add(CapturedLiveMarker(blockIdx, startFrame, timing))
+            },
+        )
+        // Simulate superseding seek bumping activeGen before consumer flushes buffered packet.
+        cancelFlag.set(true)
+        cancelActiveGen.set(3L)
+        cancelConsumer.runLoop()
+        assertEquals(AudioDrainResult.STOPPED, cancelConsumer.drainResult)
+        assertEquals(0L, cancelConsumer.totalFramesWritten)
+        assertTrue(cancelMarkers.isEmpty())
     }
 }
