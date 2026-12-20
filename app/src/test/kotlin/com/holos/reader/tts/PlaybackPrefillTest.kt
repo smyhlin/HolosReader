@@ -38,4 +38,85 @@ class PlaybackPrefillTest {
         assertEquals(0, buffer.frames)
         assertTrue(buffer.packets.isEmpty())
     }
+
+    @Test
+    fun blockEndFlushesStartupBufferBeforeResettingMarkerAndPreservesRecoveryOrder() {
+        val events = mutableListOf<String>()
+        val startupBuffer = PlaybackPrefill<PlaybackPacket>(24_000, 1200)
+        startupBuffer.add(PlaybackPacket.Audio(0, FloatArray(12_000)), 12_000)
+        val blockEnd = PlaybackPacket.BlockEnd(0, 12_000L)
+
+        // Startup: flush buffered pass first, then reset marker so pass 2 emits a new marker.
+        assertTrue(
+            consumeBufferedBlockEnd(
+                packet = blockEnd,
+                recovering = false,
+                playbackStarted = false,
+                prebuffer = startupBuffer,
+                flushPrebuffer = {
+                    events.add("flush")
+                    true
+                },
+                resetLastEnqueuedBlock = { events.add("reset") },
+            ),
+        )
+        assertEquals(listOf("flush", "reset"), events)
+        assertEquals(1, startupBuffer.packets.size)
+
+        // Failed startup flush: stop immediately without resetting marker state.
+        events.clear()
+        assertFalse(
+            consumeBufferedBlockEnd(
+                packet = blockEnd,
+                recovering = false,
+                playbackStarted = false,
+                prebuffer = startupBuffer,
+                flushPrebuffer = {
+                    events.add("flush-fail")
+                    false
+                },
+                resetLastEnqueuedBlock = { events.add("reset") },
+            ),
+        )
+        assertEquals(listOf("flush-fail"), events)
+
+        // Recovery: append BlockEnd behind buffered audio without flushing or resetting early.
+        events.clear()
+        val recoveryBuffer = PlaybackPrefill<PlaybackPacket>(24_000, 1200)
+        recoveryBuffer.add(PlaybackPacket.Audio(0, FloatArray(6_000)), 6_000)
+        assertTrue(
+            consumeBufferedBlockEnd(
+                packet = blockEnd,
+                recovering = true,
+                playbackStarted = false,
+                prebuffer = recoveryBuffer,
+                flushPrebuffer = {
+                    events.add("flush")
+                    true
+                },
+                resetLastEnqueuedBlock = { events.add("reset") },
+            ),
+        )
+        assertTrue(events.isEmpty())
+        assertEquals(2, recoveryBuffer.packets.size)
+        assertTrue(recoveryBuffer.packets[0] is PlaybackPacket.Audio)
+        assertEquals(blockEnd, recoveryBuffer.packets[1])
+
+        // Steady state: reset immediately without flushing.
+        events.clear()
+        assertTrue(
+            consumeBufferedBlockEnd(
+                packet = blockEnd,
+                recovering = false,
+                playbackStarted = true,
+                prebuffer = recoveryBuffer,
+                flushPrebuffer = {
+                    events.add("flush")
+                    true
+                },
+                resetLastEnqueuedBlock = { events.add("reset") },
+            ),
+        )
+        assertEquals(listOf("reset"), events)
+    }
 }

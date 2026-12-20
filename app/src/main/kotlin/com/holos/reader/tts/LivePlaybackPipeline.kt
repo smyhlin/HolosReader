@@ -35,6 +35,29 @@ internal sealed class PlaybackPacket {
     data object ChapterEnd : PlaybackPacket()
 }
 
+/**
+ * Processes [PlaybackPacket.BlockEnd] strictly after its buffered PCM.
+ * During starvation recovery the boundary stays queued behind prior audio; during startup
+ * any buffered pass is flushed before clearing the last-enqueued block marker so an immediate
+ * A–B repeat of the same block emits a fresh start marker.
+ */
+internal inline fun consumeBufferedBlockEnd(
+    packet: PlaybackPacket.BlockEnd,
+    recovering: Boolean,
+    playbackStarted: Boolean,
+    prebuffer: PlaybackPrefill<PlaybackPacket>,
+    flushPrebuffer: () -> Boolean,
+    resetLastEnqueuedBlock: () -> Unit,
+): Boolean {
+    if (recovering) {
+        prebuffer.add(packet)
+        return true
+    }
+    if (!playbackStarted && !flushPrebuffer()) return false
+    resetLastEnqueuedBlock()
+    return true
+}
+
 /** End of input alone never authorizes a chapter transition or consumes its sleep timer. */
 internal enum class AudioDrainResult {
     STOPPED, OUTPUT_ERROR, DRAINED;
@@ -651,6 +674,7 @@ internal class PcmConsumerEngine(
     private val beforeTrackPublish: (() -> Unit)? = null,
     private val syncWorkerFactory: ((() -> Boolean) -> Thread)? = null,
     private val onOutputFailure: (() -> Unit)? = null,
+    private val onBlockMarker: (blockIndex: Int, startFrame: Long) -> Unit = { _, _ -> },
 ) {
     private val trackLock: Any = trackOwner?.lock ?: Any()
     private val framePosition = AudioTrackFramePosition()
@@ -740,6 +764,7 @@ internal class PcmConsumerEngine(
         if (!isCurrent()) return false
         if (ap.blockIndex != lastEnqueuedBlock) {
             lastEnqueuedBlock = ap.blockIndex
+            onBlockMarker(ap.blockIndex, totalFramesWritten)
         }
         var offset = 0
         val total = ap.samples.size
@@ -852,12 +877,15 @@ internal class PcmConsumerEngine(
                     }
                     is PlaybackPacket.BlockEnd -> {
                         blockSpeechFrames[packet.blockIndex] = packet.speechFrames
-                        if (recovering) {
-                            prebuffer.add(packet)
-                        } else {
-                            lastEnqueuedBlock = -1
-                            if (!playbackStarted && !flushPrebuffer()) break
-                        }
+                        if (!consumeBufferedBlockEnd(
+                                packet = packet,
+                                recovering = recovering,
+                                playbackStarted = playbackStarted,
+                                prebuffer = prebuffer,
+                                flushPrebuffer = { flushPrebuffer() },
+                                resetLastEnqueuedBlock = { lastEnqueuedBlock = -1 },
+                            )
+                        ) break
                     }
                     is PlaybackPacket.ChapterEnd -> {
                         if (!playbackStarted && !flushPrebuffer()) break
