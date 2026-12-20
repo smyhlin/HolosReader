@@ -435,7 +435,16 @@ object OptionalServerDictionaryClient {
                     }
                     ServerLookupOutcome.Unsupported(reason, localFallback)
                 }
-                404, 422, 501 -> ServerLookupOutcome.Unsupported("Server dictionary endpoint or language pair unsupported (HTTP $code)", localFallback)
+                422 -> {
+                    val errCode = readBoundedErrorCode(conn)
+                    val msg = if (errCode == "dictionary_response_too_large") {
+                        "Dictionary entry is too large for the server response limit; try another dictionary or shorten the entry."
+                    } else {
+                        "Server dictionary endpoint or language pair unsupported (HTTP $code)"
+                    }
+                    ServerLookupOutcome.Unsupported(msg, localFallback)
+                }
+                404, 501 -> ServerLookupOutcome.Unsupported("Server dictionary endpoint or language pair unsupported (HTTP $code)", localFallback)
                 408, 504 -> ServerLookupOutcome.Timeout("Server dictionary lookup timed out (HTTP $code)", localFallback)
                 else -> ServerLookupOutcome.Unavailable("Server dictionary unavailable (HTTP $code)", localFallback)
             }
@@ -649,7 +658,16 @@ object OptionalServerDictionaryClient {
                     "Request exceeds server dictionary size limit (${continuation.maxTextCodePoints} text / ${continuation.maxContextCodePoints} context characters).",
                     currentResult,
                 )
-                404, 422, 501 -> ServerLookupOutcome.Unsupported("Server dictionary pagination unsupported (HTTP $code)", currentResult)
+                422 -> {
+                    val errCode = readBoundedErrorCode(conn)
+                    val msg = if (errCode == "dictionary_response_too_large") {
+                        "Next dictionary page is too large for the server response limit; earlier senses are preserved."
+                    } else {
+                        "Server dictionary pagination unsupported (HTTP $code)"
+                    }
+                    ServerLookupOutcome.Unsupported(msg, currentResult)
+                }
+                404, 501 -> ServerLookupOutcome.Unsupported("Server dictionary pagination unsupported (HTTP $code)", currentResult)
                 408, 504 -> ServerLookupOutcome.Timeout("Server dictionary lookup timed out (HTTP $code)", currentResult)
                 else -> ServerLookupOutcome.Unavailable("Server dictionary unavailable (HTTP $code)", currentResult)
             }
@@ -1011,4 +1029,19 @@ object OptionalServerDictionaryClient {
         sb.append('"')
         return sb.toString()
     }
+
+    internal fun readBoundedErrorCode(conn: HttpURLConnection?, maxBytes: Int = 4096): String? = runCatching {
+        val stream = conn?.errorStream ?: return@runCatching null
+        val buf = ByteArray(maxBytes)
+        var total = 0
+        while (total < maxBytes) {
+            val n = stream.read(buf, total, maxBytes - total)
+            if (n <= 0) break
+            total += n
+        }
+        stream.close()
+        val text = String(buf, 0, total, StandardCharsets.UTF_8)
+        Regex(""""error"\s*:\s*"([a-zA-Z0-9_.-]+)"""").find(text)?.groupValues?.get(1)
+            ?: Regex(""""code"\s*:\s*"([a-zA-Z0-9_.-]+)"""").find(text)?.groupValues?.get(1)
+    }.getOrNull()
 }
