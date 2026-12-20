@@ -466,7 +466,7 @@ object SyncWireCodec {
     ): String = buildString(256) {
         append("{\"chapterIndex\":").append(chapterIndex)
         append(",\"blockIndex\":").append(blockIndex)
-        append(",\"excerpt\":").append(jsonStr(excerpt.take(256)))
+        append(",\"excerpt\":").append(jsonStr(com.holos.reader.epub.PublicationLocatorResolver.safePrefix(excerpt, 256)))
         if (!locatorJson.isNullOrBlank()) append(",\"locatorJson\":").append(jsonStr(locatorJson))
         append('}')
     }

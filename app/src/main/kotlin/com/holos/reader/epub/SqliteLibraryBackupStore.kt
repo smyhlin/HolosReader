@@ -485,7 +485,7 @@ class SqliteLibraryBackupStore internal constructor(
                 put("book_id", bookId)
                 put("chapter_idx", entry.chapterIndex)
                 put("block_idx", entry.blockIndex)
-                put("excerpt", entry.excerpt.take(120))
+                put("excerpt", PublicationLocatorResolver.safePrefix(entry.excerpt, 120))
                 put("created_at", entry.createdAtMs.takeIf { it > 0L } ?: System.currentTimeMillis())
                 if (entry.locatorJson != null) put("locator_json", entry.locatorJson)
             })

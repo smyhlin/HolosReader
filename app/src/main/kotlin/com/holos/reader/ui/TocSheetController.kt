@@ -82,7 +82,7 @@ class TocSheetController(
             syncEnabled: Boolean,
             excerpt: String,
         ): String {
-            val preview = excerpt.trim().take(80)
+            val preview = com.holos.reader.epub.PublicationLocatorResolver.safePrefix(excerpt.trim(), 80, expandForward = true)
             val scope = if (syncEnabled) {
                 if (english) {
                     "Reading Sync is enabled. Removing this unplaced bookmark will also remove it from your other synced devices."
