@@ -637,4 +637,13 @@ class OfflineDictionaryAndVocabularyTest {
         assertEquals(VocabularyStore.senseKey(exampleOnlyCard), VocabularyStore.senseKey(resavedSame))
         assertFalse(VocabularyStore.senseKey(exampleOnlyCard) == VocabularyStore.senseKey(differentExample))
     }
+
+    @Test
+    fun r755_respectsSelectedSourceLanguageForMorphology() {
+        val esCandidates = UkrainianMorphology.candidateLemmas("martes", "es").map { it.lemma }
+        assertEquals(listOf("martes"), esCandidates)
+        assertTrue(UkrainianMorphology.candidateLemmas("dogs", "en").map { it.lemma }.contains("dog"))
+        assertTrue(UkrainianMorphology.candidateLemmas("dogs", "auto").map { it.lemma }.contains("dog"))
+        assertTrue(UkrainianMorphology.candidateLemmas("столи", "uk").map { it.lemma }.contains("стіл"))
+    }
 }
