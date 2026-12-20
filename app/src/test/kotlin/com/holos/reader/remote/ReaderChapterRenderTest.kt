@@ -587,6 +587,39 @@ class ReaderChapterRenderTest {
         assertEquals("Current v4 Save cache must match v4 lookup", freshWav, currentCache.find())
     }
 
+    @Test fun r747_decimalRangesStayConsistentAcrossPlayAndSavePreparation() {
+        val cases = listOf(
+            "Значення 1,5–2,5." to "Значення одна ціла п'ять десятих: дві цілі п'ять десятих.",
+            "Значення 1.5-2.5." to "Значення одна ціла п'ять десятих: дві цілі п'ять десятих.",
+            "У межах 0,25 — 0,75." to "У межах нуль цілих двадцять п'ять сотих: нуль цілих сімдесят п'ять сотих.",
+            "0,5–2" to "нуль цілих п'ять десятих: два.",
+            "2–2,50" to "два: дві цілі п'ятдесят сотих.",
+            "10–20" to "десять: двадцять.",
+        )
+        val rangeBlocks = cases.mapIndexed { idx, (raw, _) ->
+            ReaderBlock(idx, BlockType.PARAGRAPH, raw)
+        }
+        for ((raw, expected) in cases) {
+            val segs = readerNarrationSegments(raw, maxPoints = 2000, stressify = { it })
+            assertEquals(listOf(expected), segs)
+            assertFalse("Split integer replaced decimal in $raw -> $segs", segs.any { "один," in it || "один." in it })
+        }
+        val request = ReaderChapterJob(
+            chapterIndex = 4,
+            blocks = rangeBlocks,
+            speed = 1f,
+            capabilities = caps,
+            offline = offline,
+            stressify = { it },
+        )
+        val payload = request.body.decodeToString()
+        for ((_, expected) in cases) {
+            assertTrue("Save payload missing expected decimal range: $expected\n$payload", payload.contains(expected))
+        }
+        assertFalse("Save payload contains split comma decimal", "один," in payload)
+        assertFalse("Save payload contains split point decimal", "один." in payload)
+    }
+
     private fun cache(directory: File, speed: Float = 1f, endpoint: ReaderOrigin = origin, source: List<ReaderBlock> = blocks) =
         ReaderChapterCache(directory, "fixture_book", 5, endpoint, speed, source)
 

@@ -178,7 +178,9 @@ object UkrainianTextNormalizer {
     private val RE_NEG_DELTA = Regex("(?<=\\s|^|\\(|\\[)-(\\d+(?:[.,]\\d+)?)")
 
     private val RE_DECIMAL = Regex("(?<!\\d)(\\d+)[.,](\\d+)(?!\\d)")
-    private val RE_RANGE = Regex("(?<!\\d)(\\d+)\\s*[–—-]\\s*(\\d+)(?!\\d)")
+    private val RE_RANGE = Regex(
+        """(?<![\d.,])(\d+(?:[.,]\d+)?)[ \u00A0\t]*[–—-][ \u00A0\t]*(\d+(?:[.,]\d+)?)(?![\d]|[.,]\d)"""
+    )
     private val RE_HASH_NUM = Regex("#(\\d+)")
     private val RE_INT = Regex("\\d+")
     private val RE_LATIN_WORD = Regex("[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+")
@@ -617,9 +619,7 @@ object UkrainianTextNormalizer {
         // 12. Hash numbers (#12 -> номер дванадцять), ranges, decimals, remaining integers
         text = RE_HASH_NUM.replace(text) { m -> "номер ${integerToWords(m.groupValues[1])}" }
         text = RE_RANGE.replace(text) { m ->
-            val a = m.groupValues[1].toLongOrNull()
-            val b = m.groupValues[2].toLongOrNull()
-            if (a != null && b != null) "${numberToWords(a)} — ${numberToWords(b)}" else m.value
+            "${numOrDecimalToWords(m.groupValues[1])} — ${numOrDecimalToWords(m.groupValues[2])}"
         }
         text = RE_DECIMAL.replace(text) { m -> decimalToWords("${m.groupValues[1]},${m.groupValues[2]}") }
         text = RE_INT.replace(text) { integerToWords(it.value) }

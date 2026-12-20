@@ -252,6 +252,58 @@ class NumericNarrationTest {
         check("22/08/2025", "двадцять другого серпня дві тисячі двадцять п'ятого року")
     }
 
+    @Test
+    fun readsBothDecimalEndpointsAndPrecisionInRanges() {
+        val oneHalf = UkrainianTextNormalizer.normalize("1,5")
+        val twoHalf = UkrainianTextNormalizer.normalize("2,5")
+        val twoFifty = UkrainianTextNormalizer.normalize("2,50")
+        val zeroQuarter = UkrainianTextNormalizer.normalize("0,25")
+        val zeroThreeQuarters = UkrainianTextNormalizer.normalize("0,75")
+        val zeroHalf = UkrainianTextNormalizer.normalize("0,5")
+        val two = UkrainianTextNormalizer.normalize("2")
+
+        assertEquals("одна ціла п'ять десятих", oneHalf)
+        assertEquals("дві цілі п'ять десятих", twoHalf)
+        assertEquals("дві цілі п'ятдесят сотих", twoFifty)
+
+        // Comma and point decimals across hyphen, en dash, and em dash (tight & spaced)
+        val dashes = listOf("-", "–", "—", " - ", " – ", " — ", "\u00A0–\u00A0", "\u00A0—\u00A0")
+        for (dash in dashes) {
+            for (sep in listOf(",", ".")) {
+                val input = "Значення 1${sep}5${dash}2${sep}5."
+                val expected = "Значення $oneHalf: $twoHalf."
+                check(input, expected)
+                val out = UkrainianTextNormalizer.normalize(input)
+                assertTrue("No split integer words allowed in $input -> $out", !out.contains("один,") && !out.contains("один."))
+                assertTrue("No digits allowed in $input -> $out", out.codePoints().noneMatch(Character::isDigit))
+                assertEquals(out, UkrainianTextNormalizer.normalize(out))
+            }
+        }
+
+        // Issue #747 exact cases including mixed decimal/integer endpoints & precision retention
+        check("Значення 1,5–2,5.", "Значення $oneHalf: $twoHalf.")
+        check("Значення 1.5-2.5.", "Значення $oneHalf: $twoHalf.")
+        check("У межах 0,25 — 0,75.", "У межах $zeroQuarter: $zeroThreeQuarters.")
+        check("Значення 1,5 та 2,5.", "Значення $oneHalf та $twoHalf.")
+        check("0,5–2", "$zeroHalf: $two")
+        check("2–2,5", "$two: $twoHalf")
+        check("2–2,50", "$two: $twoFifty")
+        check("0.5 — 2", "$zeroHalf: $two")
+        check("2 - 2.50", "$two: $twoFifty")
+
+        // Trailing punctuation, integer-only controls, grouped thousands, signed endpoints, dates
+        check("Значення 1,5–2,5, далі 0,5–2.", "Значення $oneHalf: $twoHalf, далі $zeroHalf: $two.")
+        check("10–20", "десять: двадцять")
+        check("10-20", "десять: двадцять")
+        check("10 — 20", "десять: двадцять")
+        check("1 000–2 000", "одна тисяча: дві тисячі")
+        check("1,234,567–2,345,678", "один мільйон двісті тридцять чотири тисячі п'ятсот шістдесят сім: два мільйони триста сорок п'ять тисяч шістсот сімдесят вісім")
+        check("1,234.56–2,345.67", "одна тисяча двісті тридцять чотири цілі п'ятдесят шість сотих: дві тисячі триста сорок п'ять цілих шістдесят сім сотих")
+        check("-1,5 – 2,5", "мінус $oneHalf: $twoHalf")
+        check("5-10₴", "п'ять-десять гривень")
+        check("2077-06-09", "дев'ятого червня дві тисячі сімдесят сьомого року")
+    }
+
     private fun check(input: String, expected: String) {
         assertEquals(input, expected, UkrainianTextNormalizer.normalize(input))
     }
