@@ -1612,4 +1612,325 @@ class MediaOverlayPlaybackControllerLifecycleTest {
             assertEquals(1, controller.recordedFallbacks.size)
         }
     }
+
+    @Test
+    fun previousSkipsMissingUnplayableTextOnlyFootnoteAndDoubleFailuresWhilePreservingPauseState() {
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "Clip A.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Clip B.", anchorId = "p1"),
+                ReaderBlock(2, BlockType.PARAGRAPH, "Clip C.", anchorId = "p2"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1, "p2" to 2),
+        )
+
+        fun drainAllQueues(io: QueuedExecutor, poster: FakeMainPoster) {
+            while (io.queue.isNotEmpty() || poster.postedQueue.isNotEmpty()) {
+                io.drainAll()
+                poster.drainPosted()
+            }
+        }
+
+        // Table rows: present, footnote-skipped, missing-entry, null-player, text-only (each playing & paused).
+        for (startPaused in listOf(false, true)) {
+            for (caseName in listOf("present", "footnote", "missing", "null-player", "text-only")) {
+                val poster = FakeMainPoster()
+                val io = QueuedExecutor()
+                val persistence = FakeResumePersistence()
+                val listener = RecordingListener()
+                val createdByPath = LinkedHashMap<String, FakeOverlayAudioPlayer>()
+                val bAudioPath = if (caseName == "text-only") null else "OEBPS/audio/b.wav"
+                val clips = listOf(
+                    MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "OEBPS/audio/a.wav", "OEBPS/audio/a.wav", 0L, 10_000L),
+                    MediaOverlayClip(
+                        index = 1,
+                        parId = "p1",
+                        textHref = "ch1.xhtml#p1",
+                        textPath = "ch1.xhtml",
+                        textFragment = "p1",
+                        audioHref = bAudioPath,
+                        audioPath = bAudioPath,
+                        clipBeginMs = 0L,
+                        clipEndMs = 10_000L,
+                        isSkippable = caseName == "footnote",
+                    ),
+                    MediaOverlayClip(2, "p2", "ch1.xhtml#p2", "ch1.xhtml", "p2", "OEBPS/audio/c.wav", "OEBPS/audio/c.wav", 0L, 10_000L),
+                )
+                val doc = MediaOverlayDocument("ch1.smil", 0, "ch1.xhtml", clips)
+                val controller = MediaOverlayPlaybackController(
+                    appContext = null,
+                    resumePersistence = persistence,
+                    mainPoster = poster,
+                    playerFactory = { _, audioPath ->
+                        if (caseName == "null-player" && audioPath.endsWith("b.wav")) null
+                        else FakeOverlayAudioPlayer(durationMs = 10_000L).also { createdByPath[audioPath] = it }
+                    },
+                    audioExtractor = { _, audioPath ->
+                        if (caseName == "missing" && audioPath.endsWith("b.wav")) null
+                        else File("/virtual/async/$audioPath")
+                    },
+                    ioExecutor = io,
+                )
+                controller.setListener(listener)
+
+                controller.startOverlay("book-r807-$caseName-$startPaused", File("/virtual/book.epub"), doc, chapter, startClipIndex = 2, skipNotes = true)
+                drainAllQueues(io, poster)
+                val playerC = createdByPath["OEBPS/audio/c.wav"]!!
+                playerC.currentPositionMs = 4_000L
+                if (startPaused) controller.pauseIfPlaying(immediate = true)
+                val clipsBefore = listener.clipEvents.size
+                val savesBefore = persistence.saves.size
+
+                assertTrue("[$caseName/$startPaused] jumpClip(-1)", controller.jumpClip(-1))
+                drainAllQueues(io, poster)
+
+                val expectedIdx = if (caseName == "present") 1 else 0
+                val expectedKey = if (caseName == "present") "OEBPS/audio/b.wav" else "OEBPS/audio/a.wav"
+                val targetPlayer = createdByPath[expectedKey]!!
+                assertEquals("[$caseName/$startPaused] target clip", expectedIdx, controller.currentClipIndex)
+                assertEquals("[$caseName/$startPaused] single highlight", clipsBefore + 1, listener.clipEvents.size)
+                assertEquals("[$caseName/$startPaused] single checkpoint", savesBefore + 1, persistence.saves.size)
+                assertEquals("[$caseName/$startPaused] checkpoint value", SavedCheckpoint("book-r807-$caseName-$startPaused", 0, expectedIdx, 0L), persistence.last)
+                assertEquals("[$caseName/$startPaused] paused state", startPaused, controller.isPaused)
+                assertEquals("[$caseName/$startPaused] target startCount", if (startPaused) 0 else 1, targetPlayer.startCount)
+                assertEquals("[$caseName/$startPaused] target playing", !startPaused, targetPlayer.isPlaying)
+                assertFalse("[$caseName/$startPaused] C released", playerC.isPlaying)
+                assertEquals("[$caseName/$startPaused] C releaseCount", 1, playerC.releaseCount)
+
+                if (caseName == "present") {
+                    assertTrue(controller.jumpClip(-1))
+                    drainAllQueues(io, poster)
+                    val playerA = createdByPath["OEBPS/audio/a.wav"]!!
+                    assertEquals(0, controller.currentClipIndex)
+                    assertEquals(if (startPaused) 0 else 1, playerA.startCount)
+                }
+            }
+        }
+
+        // Two consecutive failed clips (B1 missing, B2 undecodable) between A and C -> reaches A once.
+        val doubleChapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "Clip A.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Missing B1.", anchorId = "p1"),
+                ReaderBlock(2, BlockType.PARAGRAPH, "Bad B2.", anchorId = "p2"),
+                ReaderBlock(3, BlockType.PARAGRAPH, "Clip C.", anchorId = "p3"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1, "p2" to 2, "p3" to 3),
+        )
+        val doubleDoc = MediaOverlayDocument(
+            "ch1.smil",
+            0,
+            "ch1.xhtml",
+            listOf(
+                MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "OEBPS/audio/a.wav", "OEBPS/audio/a.wav", 0L, 10_000L),
+                MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "OEBPS/audio/b1.wav", "OEBPS/audio/b1.wav", 0L, 10_000L),
+                MediaOverlayClip(2, "p2", "ch1.xhtml#p2", "ch1.xhtml", "p2", "OEBPS/audio/b2.wav", "OEBPS/audio/b2.wav", 0L, 10_000L),
+                MediaOverlayClip(3, "p3", "ch1.xhtml#p3", "ch1.xhtml", "p3", "OEBPS/audio/c.wav", "OEBPS/audio/c.wav", 0L, 10_000L),
+            ),
+        )
+        for (startPaused in listOf(false, true)) {
+            val poster = FakeMainPoster()
+            val io = QueuedExecutor()
+            val persistence = FakeResumePersistence()
+            val listener = RecordingListener()
+            val createdByPath = LinkedHashMap<String, FakeOverlayAudioPlayer>()
+            val controller = MediaOverlayPlaybackController(
+                appContext = null,
+                resumePersistence = persistence,
+                mainPoster = poster,
+                playerFactory = { _, audioPath ->
+                    if (audioPath.endsWith("b2.wav")) null
+                    else FakeOverlayAudioPlayer(durationMs = 10_000L).also { createdByPath[audioPath] = it }
+                },
+                audioExtractor = { _, audioPath ->
+                    if (audioPath.endsWith("b1.wav")) null
+                    else File("/virtual/async/$audioPath")
+                },
+                ioExecutor = io,
+            )
+            controller.setListener(listener)
+
+            controller.startOverlay("book-r807-double-$startPaused", File("/virtual/book.epub"), doubleDoc, doubleChapter, startClipIndex = 3)
+            drainAllQueues(io, poster)
+            val playerC = createdByPath["OEBPS/audio/c.wav"]!!
+            playerC.currentPositionMs = 4_000L
+            if (startPaused) controller.pauseIfPlaying(immediate = true)
+            val clipsBefore = listener.clipEvents.size
+            val savesBefore = persistence.saves.size
+
+            assertTrue(controller.jumpClip(-1))
+            drainAllQueues(io, poster)
+
+            val playerA = createdByPath["OEBPS/audio/a.wav"]!!
+            assertEquals(0, controller.currentClipIndex)
+            assertEquals(clipsBefore + 1, listener.clipEvents.size)
+            assertEquals(savesBefore + 1, persistence.saves.size)
+            assertEquals(SavedCheckpoint("book-r807-double-$startPaused", 0, 0, 0L), persistence.last)
+            assertEquals(startPaused, controller.isPaused)
+            assertEquals(if (startPaused) 0 else 1, playerA.startCount)
+            assertEquals(2, controller.recordedFallbacks.size)
+        }
+    }
+
+    @Test
+    fun previousExhaustionRetainsCurrentClipAndForwardNavigationAndCancellationStillWork() {
+        fun drainAllQueues(io: QueuedExecutor, poster: FakeMainPoster) {
+            while (io.queue.isNotEmpty() || poster.postedQueue.isNotEmpty()) {
+                io.drainAll()
+                poster.drainPosted()
+            }
+        }
+
+        val chapter = ParsedChapter(
+            blocks = listOf(
+                ReaderBlock(0, BlockType.PARAGRAPH, "Missing A.", anchorId = "p0"),
+                ReaderBlock(1, BlockType.PARAGRAPH, "Clip B.", anchorId = "p1"),
+                ReaderBlock(2, BlockType.PARAGRAPH, "Clip C.", anchorId = "p2"),
+            ),
+            anchorToBlock = mapOf("p0" to 0, "p1" to 1, "p2" to 2),
+        )
+        val exhaustedDoc = MediaOverlayDocument(
+            "ch1.smil",
+            0,
+            "ch1.xhtml",
+            listOf(
+                MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "OEBPS/audio/missing.wav", "OEBPS/audio/missing.wav", 0L, 10_000L),
+                MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "OEBPS/audio/b.wav", "OEBPS/audio/b.wav", 0L, 10_000L),
+            ),
+        )
+
+        // 1. No earlier playable clip: retains current player & position, does not mark recovered, does not overwrite checkpoint.
+        for (startPaused in listOf(false, true)) {
+            val poster = FakeMainPoster()
+            val io = QueuedExecutor()
+            val persistence = FakeResumePersistence()
+            val listener = RecordingListener()
+            val createdByPath = LinkedHashMap<String, FakeOverlayAudioPlayer>()
+            val controller = MediaOverlayPlaybackController(
+                appContext = null,
+                resumePersistence = persistence,
+                mainPoster = poster,
+                playerFactory = { _, audioPath ->
+                    FakeOverlayAudioPlayer(durationMs = 10_000L).also { createdByPath[audioPath] = it }
+                },
+                audioExtractor = { _, audioPath ->
+                    if (audioPath.endsWith("missing.wav")) null
+                    else File("/virtual/async/$audioPath")
+                },
+                ioExecutor = io,
+            )
+            controller.setListener(listener)
+
+            controller.startOverlay("book-r807-exhaust-$startPaused", File("/virtual/book.epub"), exhaustedDoc, chapter, startClipIndex = 1)
+            drainAllQueues(io, poster)
+            val playerB = createdByPath["OEBPS/audio/b.wav"]!!
+            playerB.currentPositionMs = 4_000L
+            if (startPaused) controller.pauseIfPlaying(immediate = true)
+            val clipsBefore = listener.clipEvents.size
+            val savesBefore = persistence.saves.size
+
+            assertTrue(controller.jumpClip(-1))
+            drainAllQueues(io, poster)
+
+            assertEquals(1, controller.currentClipIndex)
+            assertEquals(4_000L, playerB.currentPositionMs)
+            assertEquals(0, playerB.releaseCount)
+            assertEquals(!startPaused, playerB.isPlaying)
+            assertEquals(startPaused, controller.isPaused)
+            assertEquals(clipsBefore, listener.clipEvents.size)
+            assertEquals(savesBefore, persistence.saves.size)
+            assertEquals(1, controller.recordedFallbacks.size)
+            assertFalse(controller.recordedFallbacks.single().recoveredBySkipping)
+            assertEquals(!startPaused, poster.delayedQueue.isNotEmpty())
+        }
+
+        // 2. Next and automatic advance still skip forward past missing clips.
+        val forwardDoc = MediaOverlayDocument(
+            "ch1.smil",
+            0,
+            "ch1.xhtml",
+            listOf(
+                MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "OEBPS/audio/a.wav", "OEBPS/audio/a.wav", 0L, 5_000L),
+                MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "OEBPS/audio/missing.wav", "OEBPS/audio/missing.wav", 0L, 5_000L),
+                MediaOverlayClip(2, "p2", "ch1.xhtml#p2", "ch1.xhtml", "p2", "OEBPS/audio/c.wav", "OEBPS/audio/c.wav", 0L, 5_000L),
+            ),
+        )
+        run {
+            val poster = FakeMainPoster()
+            val io = QueuedExecutor()
+            val createdByPath = LinkedHashMap<String, FakeOverlayAudioPlayer>()
+            val controller = MediaOverlayPlaybackController(
+                appContext = null,
+                resumePersistence = FakeResumePersistence(),
+                mainPoster = poster,
+                playerFactory = { _, audioPath ->
+                    FakeOverlayAudioPlayer(durationMs = 5_000L).also { createdByPath[audioPath] = it }
+                },
+                audioExtractor = { _, audioPath ->
+                    if (audioPath.endsWith("missing.wav")) null
+                    else File("/virtual/async/$audioPath")
+                },
+                ioExecutor = io,
+            )
+            controller.startOverlay("book-r807-fwd", File("/virtual/book.epub"), forwardDoc, chapter, startClipIndex = 0)
+            drainAllQueues(io, poster)
+            assertTrue(controller.jumpClip(+1))
+            drainAllQueues(io, poster)
+            assertEquals(2, controller.currentClipIndex)
+            assertTrue(createdByPath["OEBPS/audio/c.wav"]!!.isPlaying)
+
+            // Auto-advance from clip 0 skips clip 1 to clip 2.
+            controller.startOverlay("book-r807-auto", File("/virtual/book.epub"), forwardDoc, chapter, startClipIndex = 0)
+            drainAllQueues(io, poster)
+            val playerA = createdByPath["OEBPS/audio/a.wav"]!!
+            playerA.currentPositionMs = 5_000L
+            assertTrue(poster.runNextDelayed())
+            drainAllQueues(io, poster)
+            assertEquals(2, controller.currentClipIndex)
+        }
+
+        // 3. Newer seek and Stop invalidate pending backward recovery.
+        run {
+            val poster = FakeMainPoster()
+            val io = QueuedExecutor()
+            val createdByPath = LinkedHashMap<String, FakeOverlayAudioPlayer>()
+            val controller = MediaOverlayPlaybackController(
+                appContext = null,
+                resumePersistence = FakeResumePersistence(),
+                mainPoster = poster,
+                playerFactory = { _, audioPath ->
+                    FakeOverlayAudioPlayer(durationMs = 10_000L).also { createdByPath[audioPath] = it }
+                },
+                audioExtractor = { _, audioPath ->
+                    if (audioPath.endsWith("missing.wav")) null
+                    else File("/virtual/async/$audioPath")
+                },
+                ioExecutor = io,
+            )
+            val raceDoc = MediaOverlayDocument(
+                "ch1.smil",
+                0,
+                "ch1.xhtml",
+                listOf(
+                    MediaOverlayClip(0, "p0", "ch1.xhtml#p0", "ch1.xhtml", "p0", "OEBPS/audio/missing.wav", "OEBPS/audio/missing.wav", 0L, 10_000L),
+                    MediaOverlayClip(1, "p1", "ch1.xhtml#p1", "ch1.xhtml", "p1", "OEBPS/audio/b.wav", "OEBPS/audio/b.wav", 0L, 10_000L),
+                    MediaOverlayClip(2, "p2", "ch1.xhtml#p2", "ch1.xhtml", "p2", "OEBPS/audio/c.wav", "OEBPS/audio/c.wav", 0L, 10_000L),
+                ),
+            )
+            controller.startOverlay("book-r807-seek", File("/virtual/book.epub"), raceDoc, chapter, startClipIndex = 1)
+            drainAllQueues(io, poster)
+            assertTrue(controller.jumpClip(-1))
+            assertTrue(controller.seekToClip(2, audioPositionMs = 1_200L))
+            drainAllQueues(io, poster)
+            assertEquals(2, controller.currentClipIndex)
+            assertEquals(1_200L, createdByPath["OEBPS/audio/c.wav"]!!.currentPositionMs)
+            assertTrue(controller.recordedFallbacks.isEmpty())
+
+            assertTrue(controller.jumpClip(-1))
+            controller.stop()
+            drainAllQueues(io, poster)
+            assertFalse(controller.isPlaying)
+            assertTrue(controller.recordedFallbacks.isEmpty())
+        }
+    }
 }
