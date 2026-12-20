@@ -46,9 +46,11 @@ class ReaderAudioService : Service() {
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                focusAutoResume.clear()
-                activeController?.pauseIfPlaying(immediate = true)
-                releaseWakeLock()
+                handleBecomingNoisy(
+                    controller = snapshotOwnership()?.controller,
+                    autoResume = focusAutoResume,
+                    onReleaseWakeLock = ::releaseWakeLock,
+                )
                 updateMediaSessionState()
                 updateNotification(currentTitle, currentSubtitle)
             }
@@ -58,7 +60,7 @@ class ReaderAudioService : Service() {
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         handleAudioFocusChange(
             focusChange = focusChange,
-            controller = activeController,
+            controller = snapshotOwnership()?.controller,
             autoResume = focusAutoResume,
             onAcquireWakeLock = ::acquireWakeLock,
             onReleaseWakeLock = ::releaseWakeLock,
@@ -90,7 +92,7 @@ class ReaderAudioService : Service() {
             session.setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
                     focusAutoResume.clear()
-                    val ctrl = activeController
+                    val ctrl = snapshotOwnership()?.controller
                     if (ctrl != null && ctrl.isPlaying && ctrl.isPaused) {
                         if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                             ctrl.resumeIfPaused()
@@ -105,16 +107,21 @@ class ReaderAudioService : Service() {
                 }
 
                 override fun onPause() {
-                    focusAutoResume.clear()
-                    activeController?.pauseIfPlaying()
-                    releaseWakeLock()
+                    handleExplicitPause(
+                        controller = snapshotOwnership()?.controller,
+                        autoResume = focusAutoResume,
+                        onReleaseWakeLock = ::releaseWakeLock,
+                    )
                     updateMediaSessionState()
                     updateNotification(currentTitle, currentSubtitle)
                 }
 
                 override fun onStop() {
+                    val binding = snapshotOwnership()
                     focusAutoResume.clear()
-                    activeController?.stop()
+                    if (binding != null) {
+                        dispatchStop(expectedOwnershipGeneration = binding.generation)
+                    }
                     abandonAudioFocus()
                     releaseWakeLock()
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -123,21 +130,17 @@ class ReaderAudioService : Service() {
 
                 override fun onSkipToNext() {
                     focusAutoResume.clear()
-                    onSkipNextAction?.invoke()
+                    dispatchSkipNext()
                 }
 
                 override fun onSkipToPrevious() {
                     focusAutoResume.clear()
-                    onSkipPrevAction?.invoke()
+                    dispatchSkipPrev()
                 }
 
                 override fun onSeekTo(pos: Long) {
                     focusAutoResume.clear()
-                    val dur = currentDurationMs
-                    if (dur > 0L) {
-                        val frac = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                        onSeekFractionAction?.invoke(frac)
-                    }
+                    dispatchSeekToPosition(pos)
                 }
             })
             session.isActive = true
@@ -152,7 +155,7 @@ class ReaderAudioService : Service() {
         when (intent?.action) {
             ACTION_TOGGLE_PAUSE -> {
                 focusAutoResume.clear()
-                val ctrl = activeController
+                val ctrl = snapshotOwnership()?.controller
                 if (ctrl != null && ctrl.isPlaying) {
                     if (ctrl.isPaused) {
                         if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -171,27 +174,30 @@ class ReaderAudioService : Service() {
             }
             ACTION_PREV -> {
                 focusAutoResume.clear()
-                onSkipPrevAction?.invoke()
+                dispatchSkipPrev()
             }
             ACTION_NEXT -> {
                 focusAutoResume.clear()
-                onSkipNextAction?.invoke()
+                dispatchSkipNext()
             }
             ACTION_REFRESH -> {
+                if (intent.hasExtra(EXTRA_OWNERSHIP_GEN) &&
+                    currentOwnershipGeneration() != intent.getLongExtra(EXTRA_OWNERSHIP_GEN, 0L)
+                ) return START_NOT_STICKY
                 intent.getStringExtra(EXTRA_TITLE)?.let { currentTitle = it }
                 intent.getStringExtra(EXTRA_SUBTITLE)?.let { currentSubtitle = it }
                 intent.getStringExtra(EXTRA_ALBUM)?.let { currentAlbum = it }
                 if (intent.hasExtra(EXTRA_POS_MS)) currentPositionMs = intent.getLongExtra(EXTRA_POS_MS, currentPositionMs)
                 if (intent.hasExtra(EXTRA_DUR_MS)) currentDurationMs = intent.getLongExtra(EXTRA_DUR_MS, currentDurationMs)
                 if (intent.hasExtra(EXTRA_SPEED)) currentSpeed = intent.getFloatExtra(EXTRA_SPEED, currentSpeed)
-                if (activeController?.isPaused == true) releaseWakeLock() else acquireWakeLock()
+                if (snapshotOwnership()?.controller?.isPaused == true) releaseWakeLock() else acquireWakeLock()
                 updateMediaSessionMetadata(currentTitle, currentSubtitle)
                 updateMediaSessionState()
                 updateNotification(currentTitle, currentSubtitle)
             }
             ACTION_RESUME -> {
                 focusAutoResume.clear()
-                val ctrl = activeController
+                val ctrl = snapshotOwnership()?.controller
                 if (ctrl != null && ctrl.isPlaying && ctrl.isPaused) {
                     if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                         ctrl.resumeIfPaused()
@@ -209,12 +215,21 @@ class ReaderAudioService : Service() {
                 // satisfy the startForeground() contract before tearing down the service to avoid
                 // RemoteServiceException("Context.startForegroundService() did not then call Service.startForeground()").
                 ensureForegroundIfPending()
-                if (intent.hasExtra(EXTRA_SESSION_GEN) &&
-                    (activeController as? ReaderPlaybackController)?.currentSessionGeneration !=
+                val expectedOwnerGen = if (intent.hasExtra(EXTRA_OWNERSHIP_GEN)) {
+                    intent.getLongExtra(EXTRA_OWNERSHIP_GEN, 0L)
+                } else null
+                val expectedSessionGen = if (intent.hasExtra(EXTRA_SESSION_GEN)) {
                     intent.getLongExtra(EXTRA_SESSION_GEN, 0L)
-                ) return START_NOT_STICKY
+                } else null
+                val binding = snapshotOwnership()
+                if (binding != null && !dispatchStop(
+                        expectedOwnershipGeneration = expectedOwnerGen,
+                        expectedSessionGeneration = expectedSessionGen,
+                    )
+                ) {
+                    return START_NOT_STICKY
+                }
                 focusAutoResume.clear()
-                activeController?.stop()
                 abandonAudioFocus()
                 releaseWakeLock()
                 if (isInForeground) {
@@ -224,6 +239,11 @@ class ReaderAudioService : Service() {
                 stopSelf()
             }
             else -> {
+                val requestedOwnershipGen = intent?.getLongExtra(EXTRA_OWNERSHIP_GEN, 0L) ?: 0L
+                if (requestedOwnershipGen > 0L && currentOwnershipGeneration() != requestedOwnershipGen) {
+                    ensureForegroundIfPending()
+                    return START_NOT_STICKY
+                }
                 focusAutoResume.clear()
                 currentTitle = intent?.getStringExtra(EXTRA_TITLE) ?: "HolosReader"
                 currentSubtitle = intent?.getStringExtra(EXTRA_SUBTITLE)
@@ -243,24 +263,27 @@ class ReaderAudioService : Service() {
                     stopSelf()
                 }
                 val sessionGen = intent?.getLongExtra(EXTRA_SESSION_GEN, 0L) ?: 0L
+                val ownerSnapshot = snapshotOwnership()
+                val ownerStillCurrent = requestedOwnershipGen == 0L || ownerSnapshot?.generation == requestedOwnershipGen
+                val ownerCtrl = if (ownerStillCurrent) ownerSnapshot?.controller else null
                 if (fgOk) {
                     if (requestAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                         acquireWakeLock()
                         if (sessionGen > 0L) {
-                            activeController?.onAudioFocusGranted(sessionGen)
+                            ownerCtrl?.onAudioFocusGranted(sessionGen)
                         }
                     } else {
                         if (sessionGen > 0L) {
-                            activeController?.onAudioFocusDenied(sessionGen)
+                            ownerCtrl?.onAudioFocusDenied(sessionGen)
                         } else {
-                            activeController?.pauseIfPlaying()
+                            ownerCtrl?.pauseIfPlaying()
                         }
                         releaseWakeLock()
                     }
                     updateMediaSessionState()
                     updateNotification(currentTitle, currentSubtitle)
                 } else if (sessionGen > 0L) {
-                    activeController?.onAudioFocusDenied(sessionGen)
+                    ownerCtrl?.onAudioFocusDenied(sessionGen)
                 }
             }
         }
@@ -434,10 +457,11 @@ class ReaderAudioService : Service() {
     }
 
     private fun buildNotification(title: String, subtitle: String): Notification {
+        val binding = snapshotOwnership()
         val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, activeNotificationTargetActivity ?: ReaderActivity::class.java).apply {
+            Intent(this, binding?.notificationTargetActivity ?: ReaderActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 currentBookId?.let { putExtra(ReaderActivity.EXTRA_BOOK_ID, it) }
             },
@@ -464,7 +488,7 @@ class ReaderAudioService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val paused = activeController?.isPaused == true
+        val paused = binding?.controller?.isPaused == true
         val prevLabel = AppStrings.t(this, "Назад", "Previous")
         val pauseLabel = if (paused) AppStrings.t(this, "Продовжити", "Resume") else AppStrings.t(this, "Пауза", "Pause")
         val nextLabel = AppStrings.t(this, "Далі", "Next")
@@ -522,6 +546,7 @@ class ReaderAudioService : Service() {
         const val ACTION_RESUME = "com.holos.reader.ACTION_RESUME"
         const val ACTION_STOP = "com.holos.reader.ACTION_STOP"
         const val EXTRA_SESSION_GEN = "session_gen"
+        const val EXTRA_OWNERSHIP_GEN = "ownership_gen"
         const val EXTRA_TITLE = "title"
         const val EXTRA_SUBTITLE = "subtitle"
         const val EXTRA_ALBUM = "album"
@@ -530,18 +555,226 @@ class ReaderAudioService : Service() {
         const val EXTRA_DUR_MS = "dur_ms"
         const val EXTRA_SPEED = "speed"
 
+        internal data class OwnershipBinding(
+            val generation: Long,
+            val controller: MediaPlaybackController,
+            val notificationTargetActivity: Class<out android.app.Activity>?,
+            val onSkipNext: (() -> Unit)?,
+            val onSkipPrev: (() -> Unit)?,
+            val onSeekFraction: ((Float) -> Unit)?,
+            val onStop: (() -> Unit)?,
+            val onRetire: (() -> Unit)?,
+        )
+
+        private val handoffLock = Any()
+        private val ownershipLock = Any()
+        private var ownershipGenerationCounter: Long = 0L
+        private var activeHandoffGeneration: Long = 0L
         @Volatile
-        var activeController: MediaPlaybackController? = null
-        @Volatile
-        var activeNotificationTargetActivity: Class<out android.app.Activity>? = null
+        private var ownershipBinding: OwnershipBinding? = null
+
+        internal fun snapshotOwnership(): OwnershipBinding? =
+            synchronized(ownershipLock) { ownershipBinding }
+
+        internal fun currentOwnershipGeneration(): Long =
+            synchronized(ownershipLock) { ownershipBinding?.generation ?: 0L }
+
+        fun isCurrentOwner(owner: MediaPlaybackController?, expectedOwnershipGeneration: Long? = null): Boolean {
+            if (owner == null) return false
+            return synchronized(ownershipLock) {
+                val cur = ownershipBinding ?: return@synchronized false
+                cur.controller === owner &&
+                    (expectedOwnershipGeneration == null || cur.generation == expectedOwnershipGeneration)
+            }
+        }
+
+        /**
+         * Serializes ownership transfer: retires any displaced controller first, then publishes
+         * the new controller, transport callbacks, notification target, and generation together.
+         * Never invokes external retirement hooks while holding [ownershipLock].
+         */
+        fun claimOwnership(
+            controller: MediaPlaybackController,
+            notificationTargetActivity: Class<out android.app.Activity>?,
+            onSkipNext: (() -> Unit)? = null,
+            onSkipPrev: (() -> Unit)? = null,
+            onSeekFraction: ((Float) -> Unit)? = null,
+            onStop: (() -> Unit)? = null,
+            onRetire: (() -> Unit)? = null,
+        ): Long = synchronized(handoffLock) {
+            val displaced: OwnershipBinding?
+            val handoffGen: Long
+            synchronized(ownershipLock) {
+                val current = ownershipBinding
+                handoffGen = ++ownershipGenerationCounter
+                activeHandoffGeneration = handoffGen
+                displaced = if (current != null && current.controller !== controller) current else null
+                if (displaced != null) {
+                    focusAutoResume.clear()
+                    currentDurationMs = 0L
+                    currentPositionMs = 0L
+                }
+            }
+            try {
+                if (displaced != null) {
+                    if (displaced.onRetire != null) {
+                        displaced.onRetire.invoke()
+                    } else {
+                        displaced.controller.stop()
+                    }
+                }
+            } finally {
+                synchronized(ownershipLock) {
+                    ownershipBinding = OwnershipBinding(
+                        generation = handoffGen,
+                        controller = controller,
+                        notificationTargetActivity = notificationTargetActivity,
+                        onSkipNext = onSkipNext,
+                        onSkipPrev = onSkipPrev,
+                        onSeekFraction = onSeekFraction,
+                        onStop = onStop,
+                        onRetire = onRetire,
+                    )
+                    if (activeHandoffGeneration == handoffGen) {
+                        activeHandoffGeneration = 0L
+                    }
+                }
+            }
+            handoffGen
+        }
+
+        /**
+         * Releases ownership atomically (controller, callbacks, and notification target together)
+         * only when [owner] (and optional [expectedOwnershipGeneration]) still owns the service.
+         */
+        fun releaseOwnershipIfOwner(
+            owner: MediaPlaybackController?,
+            expectedOwnershipGeneration: Long? = null,
+        ): Boolean {
+            if (owner == null) return false
+            return synchronized(ownershipLock) {
+                if (activeHandoffGeneration != 0L) return@synchronized false
+                val current = ownershipBinding ?: return@synchronized false
+                if (current.controller !== owner) return@synchronized false
+                if (expectedOwnershipGeneration != null && current.generation != expectedOwnershipGeneration) {
+                    return@synchronized false
+                }
+                ownershipBinding = null
+                true
+            }
+        }
+
+        internal fun dispatchSkipNext(): Boolean {
+            val action = snapshotOwnership()?.onSkipNext ?: return false
+            action.invoke()
+            return true
+        }
+
+        internal fun dispatchSkipPrev(): Boolean {
+            val action = snapshotOwnership()?.onSkipPrev ?: return false
+            action.invoke()
+            return true
+        }
+
+        internal fun dispatchSeekFraction(fraction: Float): Boolean {
+            val action = snapshotOwnership()?.onSeekFraction ?: return false
+            action.invoke(fraction.coerceIn(0f, 1f))
+            return true
+        }
+
+        internal fun dispatchStop(
+            expectedOwnershipGeneration: Long? = null,
+            expectedSessionGeneration: Long? = null,
+        ): Boolean {
+            val binding = snapshotOwnership() ?: return false
+            if (expectedOwnershipGeneration != null && binding.generation != expectedOwnershipGeneration) {
+                return false
+            }
+            if (expectedSessionGeneration != null &&
+                (binding.controller as? ReaderPlaybackController)?.currentSessionGeneration != expectedSessionGeneration
+            ) {
+                return false
+            }
+            val stopAction = binding.onStop
+            if (stopAction != null) {
+                stopAction.invoke()
+            } else {
+                binding.controller.stop()
+            }
+            return true
+        }
+
+        internal fun dispatchSeekToPosition(positionMs: Long): Boolean {
+            val binding = snapshotOwnership() ?: return false
+            val action = binding.onSeekFraction ?: return false
+            val dur = currentDurationMs
+            if (dur <= 0L) return false
+            val frac = (positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+            action.invoke(frac)
+            return true
+        }
+
+        var activeController: MediaPlaybackController?
+            get() = synchronized(ownershipLock) { ownershipBinding?.controller }
+            set(value) {
+                synchronized(ownershipLock) {
+                    if (value == null) {
+                        ownershipBinding = null
+                    } else {
+                        val cur = ownershipBinding
+                        val gen = ++ownershipGenerationCounter
+                        ownershipBinding = OwnershipBinding(
+                            generation = gen,
+                            controller = value,
+                            notificationTargetActivity = cur?.notificationTargetActivity,
+                            onSkipNext = cur?.onSkipNext,
+                            onSkipPrev = cur?.onSkipPrev,
+                            onSeekFraction = cur?.onSeekFraction,
+                            onStop = if (cur?.controller === value) cur.onStop else null,
+                            onRetire = if (cur?.controller === value) cur.onRetire else null,
+                        )
+                    }
+                }
+            }
+
+        var activeNotificationTargetActivity: Class<out android.app.Activity>?
+            get() = synchronized(ownershipLock) { ownershipBinding?.notificationTargetActivity }
+            set(value) {
+                synchronized(ownershipLock) {
+                    val cur = ownershipBinding ?: return@synchronized
+                    ownershipBinding = cur.copy(notificationTargetActivity = value)
+                }
+            }
+
         @Volatile
         internal var activeSessionToken: MediaSession.Token? = null
-        @Volatile
-        var onSkipNextAction: (() -> Unit)? = null
-        @Volatile
-        var onSkipPrevAction: (() -> Unit)? = null
-        @Volatile
-        var onSeekFractionAction: ((Float) -> Unit)? = null
+
+        var onSkipNextAction: (() -> Unit)?
+            get() = synchronized(ownershipLock) { ownershipBinding?.onSkipNext }
+            set(value) {
+                synchronized(ownershipLock) {
+                    val cur = ownershipBinding ?: return@synchronized
+                    ownershipBinding = cur.copy(onSkipNext = value)
+                }
+            }
+
+        var onSkipPrevAction: (() -> Unit)?
+            get() = synchronized(ownershipLock) { ownershipBinding?.onSkipPrev }
+            set(value) {
+                synchronized(ownershipLock) {
+                    val cur = ownershipBinding ?: return@synchronized
+                    ownershipBinding = cur.copy(onSkipPrev = value)
+                }
+            }
+
+        var onSeekFractionAction: ((Float) -> Unit)?
+            get() = synchronized(ownershipLock) { ownershipBinding?.onSeekFraction }
+            set(value) {
+                synchronized(ownershipLock) {
+                    val cur = ownershipBinding ?: return@synchronized
+                    ownershipBinding = cur.copy(onSeekFraction = value)
+                }
+            }
         @Volatile
         private var currentTitle: String = "HolosReader"
         @Volatile
@@ -578,6 +811,7 @@ class ReaderAudioService : Service() {
             durationMs: Long = 0L,
             speed: Float = 1.0f,
             sessionGen: Long = 0L,
+            ownershipGen: Long = 0L,
         ) {
             val intent = Intent(context, ReaderAudioService::class.java).apply {
                 action = ACTION_START
@@ -589,6 +823,7 @@ class ReaderAudioService : Service() {
                 putExtra(EXTRA_DUR_MS, durationMs)
                 putExtra(EXTRA_SPEED, speed)
                 if (sessionGen > 0L) putExtra(EXTRA_SESSION_GEN, sessionGen)
+                if (ownershipGen > 0L) putExtra(EXTRA_OWNERSHIP_GEN, ownershipGen)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -601,7 +836,10 @@ class ReaderAudioService : Service() {
                 pendingForegroundStart = false
                 Log.w(TAG, "Unable to start foreground service", e)
                 if (sessionGen > 0L) {
-                    activeController?.onAudioFocusDenied(sessionGen)
+                    val ownerSnapshot = snapshotOwnership()
+                    if (ownershipGen == 0L || ownerSnapshot?.generation == ownershipGen) {
+                        ownerSnapshot?.controller?.onAudioFocusDenied(sessionGen)
+                    }
                 }
             }
         }
@@ -614,8 +852,28 @@ class ReaderAudioService : Service() {
                 context.startService(intent)
             } catch (e: Exception) {
                 Log.w(TAG, "Unable to request audio focus resume", e)
-                activeController?.pauseIfPlaying()
+                snapshotOwnership()?.controller?.pauseIfPlaying()
             }
+        }
+
+        internal fun applyRefreshIfAllowed(
+            title: String? = null,
+            subtitle: String? = null,
+            album: String? = null,
+            positionMs: Long? = null,
+            durationMs: Long? = null,
+            speed: Float? = null,
+            owner: MediaPlaybackController? = null,
+            ownershipGen: Long = 0L,
+        ): Boolean {
+            if (owner != null && !isCurrentOwner(owner, ownershipGen.takeIf { it > 0L })) return false
+            if (title != null) currentTitle = title
+            if (subtitle != null) currentSubtitle = subtitle
+            if (album != null) currentAlbum = album
+            if (positionMs != null) currentPositionMs = positionMs
+            if (durationMs != null) currentDurationMs = durationMs
+            if (speed != null) currentSpeed = speed
+            return true
         }
 
         fun refresh(
@@ -626,13 +884,10 @@ class ReaderAudioService : Service() {
             positionMs: Long? = null,
             durationMs: Long? = null,
             speed: Float? = null,
+            owner: MediaPlaybackController? = null,
+            ownershipGen: Long = 0L,
         ) {
-            if (title != null) currentTitle = title
-            if (subtitle != null) currentSubtitle = subtitle
-            if (album != null) currentAlbum = album
-            if (positionMs != null) currentPositionMs = positionMs
-            if (durationMs != null) currentDurationMs = durationMs
-            if (speed != null) currentSpeed = speed
+            if (!applyRefreshIfAllowed(title, subtitle, album, positionMs, durationMs, speed, owner, ownershipGen)) return
             if (!isServiceRunning && !pendingForegroundStart) return
             try {
                 val intent = Intent(context, ReaderAudioService::class.java).setAction(ACTION_REFRESH).apply {
@@ -642,6 +897,7 @@ class ReaderAudioService : Service() {
                     if (positionMs != null) putExtra(EXTRA_POS_MS, positionMs)
                     if (durationMs != null) putExtra(EXTRA_DUR_MS, durationMs)
                     if (speed != null) putExtra(EXTRA_SPEED, speed)
+                    if (ownershipGen > 0L) putExtra(EXTRA_OWNERSHIP_GEN, ownershipGen)
                 }
                 context.startService(intent)
             } catch (e: Exception) {
@@ -701,12 +957,23 @@ class ReaderAudioService : Service() {
 
         internal fun shouldStopForOwner(owner: MediaPlaybackController?): Boolean {
             if (owner == null) return true
-            val current = activeController
-            return current == null || current === owner
+            return synchronized(ownershipLock) {
+                if (activeHandoffGeneration != 0L) return@synchronized false
+                val current = ownershipBinding
+                current == null || current.controller === owner
+            }
         }
 
-        internal fun shouldStopForOwner(owner: MediaPlaybackController?, expectedGeneration: Long?): Boolean {
+        internal fun shouldStopForOwner(
+            owner: MediaPlaybackController?,
+            expectedGeneration: Long?,
+            expectedOwnershipGeneration: Long? = null,
+        ): Boolean {
             if (!shouldStopForOwner(owner)) return false
+            if (expectedOwnershipGeneration != null) {
+                val actualOwnershipGen = synchronized(ownershipLock) { ownershipBinding?.generation }
+                if (actualOwnershipGen != null && actualOwnershipGen != expectedOwnershipGeneration) return false
+            }
             if (expectedGeneration != null) {
                 val actualGen = (owner as? ReaderPlaybackController)?.currentSessionGeneration
                 if (actualGen != expectedGeneration) return false
@@ -714,20 +981,30 @@ class ReaderAudioService : Service() {
             return true
         }
 
-        fun stopIfOwner(context: Context, owner: MediaPlaybackController?, expectedGeneration: Long? = null) {
-            if (!shouldStopForOwner(owner, expectedGeneration)) return
-            stopServiceForGeneration(context, expectedGeneration)
+        fun stopIfOwner(
+            context: Context,
+            owner: MediaPlaybackController?,
+            expectedGeneration: Long? = null,
+            expectedOwnershipGeneration: Long? = null,
+        ) {
+            if (!shouldStopForOwner(owner, expectedGeneration, expectedOwnershipGeneration)) return
+            stopServiceForGeneration(context, expectedGeneration, expectedOwnershipGeneration)
         }
 
-        fun stop(context: Context) = stopServiceForGeneration(context, null)
+        fun stop(context: Context) = stopServiceForGeneration(context, null, null)
 
-        private fun stopServiceForGeneration(context: Context, expectedGeneration: Long?) {
+        private fun stopServiceForGeneration(
+            context: Context,
+            expectedGeneration: Long?,
+            expectedOwnershipGeneration: Long?,
+        ) {
             try {
                 if (pendingForegroundStart) {
                     // Never call stopService() on API 26-30 while startForegroundService() is still pending;
                     // route through ACTION_STOP so onStartCommand satisfies startForeground() before stopping.
                     context.startService(Intent(context, ReaderAudioService::class.java).setAction(ACTION_STOP).apply {
                         if (expectedGeneration != null) putExtra(EXTRA_SESSION_GEN, expectedGeneration)
+                        if (expectedOwnershipGeneration != null) putExtra(EXTRA_OWNERSHIP_GEN, expectedOwnershipGeneration)
                     })
                 } else {
                     context.stopService(Intent(context, ReaderAudioService::class.java))

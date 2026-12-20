@@ -448,4 +448,177 @@ class ReaderPlaybackIntentAndStopTest {
             ReaderNarrationOwnerPolicy.formatSaveChapterTitle("", "  ", "Saving chapter audio"),
         )
     }
+
+    @Test
+    fun mediaSessionStopDuringDelayedChapterCommitCancelsAutoPlayAndAllowsLaterExplicitPlay() {
+        val gate = ChapterAutoPlayGate()
+        val poster = FakePoster()
+        var autoPlayStarts = 0
+        var serviceStops = 0
+        var bufferingCleared = false
+        var playingCleared = false
+        var uiReset = false
+        val ttsController = StubTtsController(isPlaying = false, currentSessionGeneration = 10L)
+        val gen = ReaderAudioService.claimOwnership(
+            controller = ttsController,
+            notificationTargetActivity = com.holos.reader.ui.ReaderActivity::class.java,
+            onStop = {
+                ReaderNarrationStopCoordinator.stopActiveNarration(
+                    ttsController = ttsController,
+                    mediaOverlayController = null,
+                    onBeforeStop = {
+                        gate.invalidate()
+                        bufferingCleared = true
+                        playingCleared = true
+                    },
+                    onStopServiceForOwner = { serviceStops++ },
+                    onAfterStopUi = { uiReset = true },
+                )
+            },
+        )
+
+        val pendingEpoch = gate.beginAutoPlay()
+        assertTrue(gate.isStillValid(pendingEpoch))
+
+        // External MediaSession Stop arrives while next-chapter commit is held beyond 800ms.
+        assertTrue(ReaderAudioService.dispatchStop(expectedOwnershipGeneration = gen))
+        assertTrue(bufferingCleared)
+        assertTrue(playingCleared)
+        assertTrue(uiReset)
+        assertEquals(1, serviceStops)
+        assertFalse(gate.isStillValid(pendingEpoch))
+
+        // Delayed chapter commit runs after 800ms: autoplay must NOT start.
+        if (gate.isStillValid(pendingEpoch)) autoPlayStarts++
+        poster.drainAll()
+        assertEquals(0, autoPlayStarts)
+
+        // Normal uninterrupted advance starts once.
+        val uninterruptedEpoch = gate.beginAutoPlay()
+        if (gate.isStillValid(uninterruptedEpoch)) autoPlayStarts++
+        assertEquals(1, autoPlayStarts)
+    }
+
+    @Test
+    fun mediaSessionStopDuringInterChapterPauseCancelsPostedRunnable() {
+        val gate = ChapterAutoPlayGate()
+        val poster = FakePoster()
+        var autoPlayStarts = 0
+        val ttsController = StubTtsController(isPlaying = false, currentSessionGeneration = 11L)
+        var delayedRunnable: Runnable? = null
+        val gen = ReaderAudioService.claimOwnership(
+            controller = ttsController,
+            notificationTargetActivity = com.holos.reader.ui.ReaderActivity::class.java,
+            onStop = {
+                ReaderNarrationStopCoordinator.stopActiveNarration(
+                    ttsController = ttsController,
+                    mediaOverlayController = null,
+                    onBeforeStop = {
+                        gate.invalidate()
+                        delayedRunnable?.let { poster.removeCallbacks(it) }
+                    },
+                    onStopServiceForOwner = {},
+                )
+            },
+        )
+
+        val epoch = gate.beginAutoPlay()
+        val runnable = Runnable {
+            if (gate.isStillValid(epoch) && !ttsController.isPlaying) {
+                autoPlayStarts++
+            }
+        }
+        delayedRunnable = runnable
+        poster.postDelayed(runnable, 800L)
+
+        // MediaSession Stop arrives during the 800ms inter-chapter pause.
+        assertTrue(ReaderAudioService.dispatchStop(expectedOwnershipGeneration = gen))
+        runnable.run()
+        poster.drainAll()
+        assertEquals(0, autoPlayStarts)
+    }
+
+    @Test
+    fun mediaSessionStopMidBlockClosesListeningTimeAt5SecondsAndIgnores60SecondsSilence() {
+        var nowMs = 0L
+        val tracker = ReadingSessionTracker(clockMs = { nowMs })
+        val ttsController = StubTtsController(isPlaying = true, isPaused = false, currentSessionGeneration = 20L)
+        var totalListeningSec = 0L
+        var uiShowsPlay = false
+
+        val gen = ReaderAudioService.claimOwnership(
+            controller = ttsController,
+            notificationTargetActivity = com.holos.reader.ui.ReaderActivity::class.java,
+            onStop = {
+                ReaderNarrationStopCoordinator.stopActiveNarration(
+                    ttsController = ttsController,
+                    mediaOverlayController = null,
+                    onBeforeStop = {
+                        tracker.setAudioBuffering(false)
+                        tracker.setAudioPlaying(false)
+                    },
+                    onStopServiceForOwner = {},
+                    onAfterStopUi = {
+                        uiShowsPlay = true
+                        totalListeningSec += tracker.flushDelta().listeningSeconds
+                    },
+                )
+            },
+        )
+
+        // Steady playback, background, and checkpoint flush.
+        tracker.setForeground(true)
+        tracker.setAudioPlaying(true)
+        tracker.setForeground(false)
+        totalListeningSec += tracker.flushDelta().listeningSeconds
+        assertEquals(0L, totalListeningSec)
+
+        // Stop arrives via MediaSession 5 seconds later.
+        nowMs += 5_000L
+        assertTrue(ReaderAudioService.dispatchStop(expectedOwnershipGeneration = gen))
+        assertFalse(ttsController.isPlaying)
+        assertTrue(uiShowsPlay)
+        assertEquals(5L, totalListeningSec)
+
+        // Return 60 seconds later: zero extra listening seconds accrued during silence.
+        nowMs += 60_000L
+        tracker.setForeground(true)
+        val postReturnDelta = tracker.flushDelta()
+        assertEquals(0L, postReturnDelta.listeningSeconds)
+        assertEquals(5L, totalListeningSec + postReturnDelta.listeningSeconds)
+    }
+
+    @Test
+    fun staleMediaSessionStopForReplacedOwnerCannotCancelNewOwnerAndLegacyFallbackWorks() {
+        val ownerA = StubTtsController(isPlaying = true, isPaused = false, currentSessionGeneration = 1L)
+        val ownerB = StubTtsController(isPlaying = true, isPaused = false, currentSessionGeneration = 7L)
+        var stopACalls = 0
+        val genA = ReaderAudioService.claimOwnership(
+            controller = ownerA,
+            notificationTargetActivity = com.holos.reader.ui.ReaderActivity::class.java,
+            onStop = {
+                stopACalls++
+                ownerA.stop()
+            },
+        )
+        // Owner B replaces Owner A (no custom onStop -> falls back to ownerB.stop()).
+        val genB = ReaderAudioService.claimOwnership(
+            controller = ownerB,
+            notificationTargetActivity = com.holos.reader.ui.LocalAudiobookActivity::class.java,
+        )
+        assertTrue(genB > genA)
+        assertFalse("Owner A must be retired when Owner B takes over", ownerA.isPlaying)
+
+        // Stale Stop for Owner A or wrong session generation on Owner B must be rejected.
+        assertFalse(ReaderAudioService.dispatchStop(expectedOwnershipGeneration = genA))
+        assertFalse(ReaderAudioService.dispatchStop(expectedOwnershipGeneration = genB, expectedSessionGeneration = 6L))
+        assertEquals(0, stopACalls)
+        assertTrue(ownerB.isPlaying)
+        assertEquals(0, ownerB.stopCalls)
+
+        // Matching Stop for Owner B invokes controller.stop() directly.
+        assertTrue(ReaderAudioService.dispatchStop(expectedOwnershipGeneration = genB, expectedSessionGeneration = 7L))
+        assertFalse(ownerB.isPlaying)
+        assertEquals(1, ownerB.stopCalls)
+    }
 }
