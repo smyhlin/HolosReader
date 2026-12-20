@@ -620,6 +620,37 @@ class ReaderChapterRenderTest {
         assertFalse("Save payload contains split point decimal", "один." in payload)
     }
 
+    @Test fun r753_clockTimeAndFollowingQuantityStaySeparateAcrossPlayAndSave() {
+        val cases = listOf(
+            "О 12:30 100 грн." to "О дванадцять годин тридцять хвилин сто гривень.",
+            "О 12:30:15 100 учасників фінішували." to "О дванадцять годин тридцять хвилин п'ятнадцять секунд сто учасників фінішували.",
+            "О 12:30 500 000 людей." to "О дванадцять годин тридцять хвилин п'ятсот тисяч людей.",
+            "Переказ: 500 000 грн." to "Переказ: п'ятсот тисяч гривень.",
+            "О 12:30 50 людей." to "О дванадцять годин тридцять хвилин п'ятдесят людей.",
+        )
+        val clockBlocks = cases.mapIndexed { idx, (raw, _) ->
+            ReaderBlock(idx, BlockType.PARAGRAPH, raw)
+        }
+        for ((raw, expected) in cases) {
+            val segs = readerNarrationSegments(raw, maxPoints = 2000, stressify = { it })
+            assertEquals(listOf(expected), segs)
+            assertFalse("Merged clock+quantity in $raw -> $segs", segs.any { "тридцять тисяч" in it || "п'ятнадцять тисяч" in it })
+        }
+        val request = ReaderChapterJob(
+            chapterIndex = 5,
+            blocks = clockBlocks,
+            speed = 1f,
+            capabilities = caps,
+            offline = offline,
+            stressify = { it },
+        )
+        val payload = request.body.decodeToString()
+        for ((_, expected) in cases) {
+            assertTrue("Save payload missing expected clock+quantity: $expected\n$payload", payload.contains(expected))
+        }
+        assertFalse("Save payload merged clock minute and amount", "тридцять тисяч" in payload)
+    }
+
     private fun cache(directory: File, speed: Float = 1f, endpoint: ReaderOrigin = origin, source: List<ReaderBlock> = blocks) =
         ReaderChapterCache(directory, "fixture_book", 5, endpoint, speed, source)
 
