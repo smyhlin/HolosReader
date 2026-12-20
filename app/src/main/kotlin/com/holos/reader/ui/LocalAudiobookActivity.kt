@@ -66,6 +66,8 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
 
     private var userScrubbing = false
     private var chapterAdapter: ArrayAdapter<String>? = null
+    private val chapterLabels = mutableListOf<String>()
+    private var displayedManifestRevision: Long = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -171,9 +173,9 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
         }
     }
 
-    internal fun addBookmarkAtCurrentPosition(): Boolean {
-        val rec = bookRecord ?: return false
-        val ctrl = controller ?: return false
+    internal fun addBookmarkAtCurrentPosition(): BookDatabase.AudiobookBookmarkInsertResult {
+        val rec = bookRecord ?: return BookDatabase.AudiobookBookmarkInsertResult.FAILED
+        val ctrl = controller ?: return BookDatabase.AudiobookBookmarkInsertResult.FAILED
         val snap = ctrl.snapshot()
         val locator = AudiobookBookmarkLocator(
             trackIndex = snap.trackIndex,
@@ -183,15 +185,12 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             trackLocalMs = snap.trackLocalMs,
         )
         val excerpt = "${snap.chapterTitle} @ ${AudiobookTimeline.formatDurationMs(snap.globalPositionMs)}"
-        val posSec = (snap.globalPositionMs / 1000L).toInt().coerceAtLeast(0)
-        db.addBookmark(
+        return db.addAudiobookBookmark(
             bookId = rec.id,
-            chapterIndex = snap.chapterIndex,
-            blockIndex = posSec,
+            locator = locator,
             excerpt = excerpt,
             locatorJson = AudiobookManifestJson.serializeBookmarkLocator(locator),
         )
-        return true
     }
 
     private fun buildUi(rec: BookRecord, m: AudiobookManifest) {
@@ -364,9 +363,15 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
             onSpeed = ::showSpeedDialog,
             onSleep = ::showSleepDialog,
             onBookmark = {
-                if (addBookmarkAtCurrentPosition()) {
-                    Toast.makeText(this, tr("Закладку збережено", "Bookmark saved"), Toast.LENGTH_SHORT).show()
+                val msg = when (addBookmarkAtCurrentPosition()) {
+                    BookDatabase.AudiobookBookmarkInsertResult.SAVED ->
+                        tr("Закладку збережено", "Bookmark saved")
+                    BookDatabase.AudiobookBookmarkInsertResult.ALREADY_EXISTS ->
+                        tr("Закладка в цій позиції вже існує", "Bookmark already exists at this position")
+                    BookDatabase.AudiobookBookmarkInsertResult.FAILED ->
+                        tr("Не вдалося зберегти закладку", "Could not save bookmark")
                 }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             },
             onBookmarks = ::showBookmarksDialog,
         )
@@ -383,11 +388,10 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
         }
         root.addView(chaptersHeader)
 
-        val chapterLabels = m.chapters.map { ch ->
-            val ts = AudiobookTimeline.formatDurationMs(ch.globalStartMs)
-            val missingTag = if (ch.missingTrack) " [missing]" else ""
-            "${formatChapterLabel(ch.index, ch.title)}  ($ts)$missingTag"
-        }
+        val liveManifest = controller?.manifest ?: m
+        chapterLabels.clear()
+        chapterLabels.addAll(formatChapterLabels(liveManifest))
+        displayedManifestRevision = controller?.snapshot()?.manifestRevision ?: 0L
         chapterAdapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, chapterLabels) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val tv = super.getView(position, convertView, parent) as TextView
@@ -414,8 +418,24 @@ class LocalAudiobookActivity : Activity(), LocalAudiobookPlaybackController.List
         setContentView(chapterList)
     }
 
+    private fun formatChapterLabels(m: AudiobookManifest): List<String> = m.chapters.map { ch ->
+        val ts = AudiobookTimeline.formatDurationMs(ch.globalStartMs)
+        val missingTag = if (ch.missingTrack) " [missing]" else ""
+        "${formatChapterLabel(ch.index, ch.title)}  ($ts)$missingTag"
+    }
+
+    private fun refreshChapterLabelsIfNeeded(revision: Long) {
+        if (displayedManifestRevision == revision) return
+        val liveManifest = controller?.manifest ?: return
+        displayedManifestRevision = revision
+        chapterLabels.clear()
+        chapterLabels.addAll(formatChapterLabels(liveManifest))
+        chapterAdapter?.notifyDataSetChanged()
+    }
+
     private fun renderSnapshot(snap: LocalAudiobookPlaybackController.Snapshot) {
         lastSpeed = snap.playbackSpeed
+        refreshChapterLabelsIfNeeded(snap.manifestRevision)
         if (displayedChapter != snap.chapterIndex) {
             displayedChapter = snap.chapterIndex
             chapterTitleTv.text = formatChapterLabel(snap.chapterIndex, snap.chapterTitle)

@@ -337,6 +337,7 @@ class LocalAudiobookPlaybackController internal constructor(
         val sleepRemainingMs: Long,
         val sleepEndOfChapter: Boolean,
         val trackLocalMs: Long = 0L,
+        val manifestRevision: Long = 0L,
     )
 
     private val lock = Any()
@@ -376,6 +377,10 @@ class LocalAudiobookPlaybackController internal constructor(
     private var sleepAnchorChapterIndex: Int = -1
     @Volatile
     private var lastPersistedMs: Long = -1L
+    @Volatile
+    private var completedAtEnd: Boolean = false
+    @Volatile
+    private var manifestRevision: Long = 0L
 
     @Volatile
     var listener: Listener? = null
@@ -412,6 +417,7 @@ class LocalAudiobookPlaybackController internal constructor(
     fun restoreSavedState(): AudiobookPlaybackState {
         val saved = statePersistence.load(bookId)
         if (saved != null) {
+            completedAtEnd = saved.completed
             currentSpeed = saved.playbackSpeed.coerceIn(LocalAudiobookStateStore.MIN_SPEED, LocalAudiobookStateStore.MAX_SPEED)
             val useTrackAnchor = saved.trackIndex in manifest.tracks.indices &&
                 (saved.trackLocalMs >= 0L || manifest.tracks[saved.trackIndex].durationMs <= 0L)
@@ -443,6 +449,7 @@ class LocalAudiobookPlaybackController internal constructor(
                 0L,
                 currentGlobalPositionMs,
             )
+            completedAtEnd = false
             currentSpeed = 1.0f
         }
         notifyListener()
@@ -457,10 +464,24 @@ class LocalAudiobookPlaybackController internal constructor(
         playbackSpeed = currentSpeed,
         updatedAtMs = wallClockMs(),
         trackLocalMs = currentTrackLocalMs,
+        completed = completedAtEnd,
     )
 
     fun startOrResume() {
         if (playingFlag.get() && !pausedFlag.get()) return
+        if (completedAtEnd) {
+            val restartTarget = AudiobookTimeline.firstPlayableTrackTarget(manifest)
+            if (restartTarget == null) {
+                listener?.onError("No playable audio tracks in audiobook.")
+                return
+            }
+            if (restartTarget.skippedMissingTrack) {
+                listener?.onWarning("Skipped missing track in audiobook manifest.")
+            }
+            completedAtEnd = false
+            startAtTarget(restartTarget, requestService = true)
+            return
+        }
         if (playingFlag.get() && pausedFlag.get()) {
             serviceBridge.requestResume()
             return
@@ -534,6 +555,7 @@ class LocalAudiobookPlaybackController internal constructor(
                 tracks = mergedTracks,
                 chapters = updatedChapters,
             )
+            manifestRevision++
             currentGlobalPositionMs = AudiobookTimeline.toGlobalMs(manifest.tracks, currentTrackIndex, currentTrackLocalMs)
             currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
                 manifest.chapters,
@@ -547,25 +569,45 @@ class LocalAudiobookPlaybackController internal constructor(
     }
 
     fun nextChapter() {
-        val nextIdx = (currentChapterIndex + 1).coerceAtMost(manifest.chapters.lastIndex)
-        if (nextIdx != currentChapterIndex) {
-            seekToChapter(nextIdx, autoPlay = playingFlag.get() && !pausedFlag.get())
-        }
+        val resolved = AudiobookTimeline.resolveDirectionalChapterTarget(
+            manifest = manifest,
+            currentChapterIndex = currentChapterIndex,
+            direction = +1,
+        ) ?: return
+        seekToResolvedTarget(resolved, autoPlay = playingFlag.get() && !pausedFlag.get(), warnIfSkipped = true)
     }
 
     fun prevChapter() {
         val curCh = manifest.chapters.getOrNull(currentChapterIndex)
         val withinChapterMs = if (curCh != null) currentGlobalPositionMs - curCh.globalStartMs else 0L
-        val targetIdx = if (withinChapterMs > 3_000L || currentChapterIndex == 0) {
-            currentChapterIndex
-        } else {
-            (currentChapterIndex - 1).coerceAtLeast(0)
+        val shouldPlay = playingFlag.get() && !pausedFlag.get()
+        if (withinChapterMs > 3_000L || currentChapterIndex == 0) {
+            val curTrack = curCh?.let { manifest.tracks.getOrNull(it.trackIndex) }
+            if (curCh != null && !curCh.missingTrack && curTrack != null && !curTrack.missing) {
+                seekToChapter(currentChapterIndex, autoPlay = shouldPlay)
+                return
+            }
         }
-        seekToChapter(targetIdx, autoPlay = playingFlag.get() && !pausedFlag.get())
+        val prevResolved = AudiobookTimeline.resolveDirectionalChapterTarget(
+            manifest = manifest,
+            currentChapterIndex = currentChapterIndex,
+            direction = -1,
+        )
+        if (prevResolved != null) {
+            seekToResolvedTarget(prevResolved, autoPlay = shouldPlay, warnIfSkipped = true)
+        } else if (curCh != null && !curCh.missingTrack) {
+            seekToChapter(currentChapterIndex, autoPlay = shouldPlay)
+        }
     }
 
     fun skipRelativeMs(deltaMs: Long) {
-        seekToGlobalMs((currentGlobalPositionMs + deltaMs).coerceAtLeast(0L))
+        val resolved = AudiobookTimeline.resolveRelativeSeekTarget(
+            manifest = manifest,
+            currentTrackIndex = currentTrackIndex,
+            currentTrackLocalMs = currentTrackLocalMs,
+            deltaMs = deltaMs,
+        ) ?: return
+        seekToResolvedTarget(resolved, autoPlay = false, warnIfSkipped = true)
     }
 
     fun seekToGlobalMs(targetGlobalMs: Long, autoPlay: Boolean = false) {
@@ -585,6 +627,7 @@ class LocalAudiobookPlaybackController internal constructor(
         val shouldPlay = autoPlay || wasActivelyPlaying
 
         synchronized(lock) {
+            completedAtEnd = false
             commandSeq++
             currentTrackIndex = resolved.trackIndex
             currentTrackLocalMs = resolved.trackLocalMs
@@ -724,13 +767,17 @@ class LocalAudiobookPlaybackController internal constructor(
                     false
                 }
             } else {
-                val target = AudiobookTimeline.resolveTrackTarget(
-                    manifest = manifest,
-                    trackIndex = currentTrackIndex,
-                    trackLocalMs = currentTrackLocalMs,
-                    chapterIndexHint = currentChapterIndex,
-                ) ?: AudiobookTimeline.resolveTarget(manifest, currentGlobalPositionMs)
-                    ?: return@synchronized false
+                val target = if (completedAtEnd) {
+                    AudiobookTimeline.firstPlayableTrackTarget(manifest)
+                } else {
+                    AudiobookTimeline.resolveTrackTarget(
+                        manifest = manifest,
+                        trackIndex = currentTrackIndex,
+                        trackLocalMs = currentTrackLocalMs,
+                        chapterIndexHint = currentChapterIndex,
+                    ) ?: AudiobookTimeline.resolveTarget(manifest, currentGlobalPositionMs)
+                } ?: return@synchronized false
+                if (completedAtEnd) completedAtEnd = false
                 failureMessage = startAtTargetLocked(target, requestService = false)
                 failureMessage == null
             }
@@ -1135,6 +1182,7 @@ class LocalAudiobookPlaybackController internal constructor(
             } else {
                 skippedGap = false
                 target = null
+                completedAtEnd = true
                 val endMs = effectiveTotalDurationMs()
                 currentGlobalPositionMs = endMs
                 currentTrackLocalMs = manifest.tracks.getOrNull(currentTrackIndex)?.durationMs?.coerceAtLeast(0L) ?: currentTrackLocalMs
@@ -1248,6 +1296,7 @@ class LocalAudiobookPlaybackController internal constructor(
             tracks = updatedTracks,
             chapters = updatedChapters,
         )
+        manifestRevision++
     }
 
     private fun effectiveTotalDurationMs(): Long {
@@ -1382,6 +1431,7 @@ class LocalAudiobookPlaybackController internal constructor(
             sleepRemainingMs = sleepRem,
             sleepEndOfChapter = sleepEndOfChapter,
             trackLocalMs = currentTrackLocalMs,
+            manifestRevision = manifestRevision,
         )
     }
 
