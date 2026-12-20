@@ -751,12 +751,12 @@ internal class ReaderChapterCache(
         onValidated()
         val target = File(directory, "$prefix$generation.wav")
         val lease = OfflineStorageManager.acquireWrite(target) ?: error("Audio cache is in use")
+        var published = false
         lease.use {
             val targetIndex = OfflineAudioCache.indexFileFor(target)
             val targetSidecar = OfflineAudioCache.timingSidecarFileFor(target)
             val targetReady = OfflineAudioCache.readyFileFor(target)
             check(!target.exists() && !targetIndex.exists() && !targetReady.exists())
-            var published = false
             try {
                 checkActive()
                 check(stagedWav.renameTo(target))
@@ -795,6 +795,23 @@ internal class ReaderChapterCache(
                     targetIndex.delete()
                     target.delete()
                 }
+            }
+        }
+        if (published) {
+            // Retire older equivalent copies only after commit succeeds, skipping leased files (#788).
+            val expectedProfile = if (adaptivePlan == null && flashSr == null) {
+                Triple(job.offline.voice.voice, job.offline.voice.recipe, job.offline.voice.sampleRate.toString())
+            } else {
+                Triple("", "", "")
+            }
+            runCatching {
+                OfflineStorageManager.retireEquivalentServerDuplicates(
+                    publishedWav = target,
+                    prefix = prefix,
+                    expectedProfile = expectedProfile,
+                    validated = validated,
+                    ids = ids,
+                )
             }
         }
         return target

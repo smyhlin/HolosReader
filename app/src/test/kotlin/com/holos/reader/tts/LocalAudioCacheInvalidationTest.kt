@@ -2,6 +2,15 @@ package com.holos.reader.tts
 
 import com.holos.reader.epub.BlockType
 import com.holos.reader.epub.ReaderBlock
+import com.holos.reader.remote.ReaderCapabilities
+import com.holos.reader.remote.ReaderChapterArtifact
+import com.holos.reader.remote.ReaderChapterCache
+import com.holos.reader.remote.ReaderChapterJob
+import com.holos.reader.remote.ReaderOfflineVoice
+import com.holos.reader.remote.ReaderOrigin
+import com.holos.reader.remote.ReaderSingleVoiceProfile
+import com.holos.reader.remote.ReaderVoice
+import java.io.InterruptedIOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -474,5 +483,252 @@ class LocalAudioCacheInvalidationTest {
         val (_, rem1x) = timeline.estimateElapsedRemainingSec(0, 1.0f)
         val (_, rem2x) = timeline.estimateElapsedRemainingSec(0, 2.0f)
         assertTrue("Expected 2.0x remaining ($rem2x) < 1.0x remaining ($rem1x)", rem2x < rem1x)
+    }
+
+    @Test
+    fun r788_threeIdenticalServerSavesSettleAtOneGenerationAndColdPlayWorks() {
+        val dir = tmp.newFolder("r788_repeat")
+        val origin = ReaderOrigin.parse("https://fixture.test:9443")
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Тестовий абзац для повторення."))
+        val voice = ReaderVoice("holos-uk", "recipe-v1", "cpu", 24000, true)
+        val profile = ReaderSingleVoiceProfile(voice.voice, voice.recipe, voice.sampleRate)
+        val offline = ReaderOfflineVoice(voice, 2, 260, 2 * 1024 * 1024, 256, 1024, 16)
+        val caps = ReaderCapabilities(2000, voice, offline)
+        val cache = ReaderChapterCache(dir, "book1", 0, origin, 1.0f, blocks, singleVoiceProfile = profile)
+
+        fun publishServerSave(
+            targetCache: ReaderChapterCache = cache,
+            v: ReaderVoice = voice,
+            off: ReaderOfflineVoice = offline,
+            c: ReaderCapabilities = caps,
+            withSidecar: Boolean = false,
+            onCommit: (((() -> Unit) -> Boolean))? = null,
+        ): File {
+            val job = ReaderChapterJob(0, targetCache.spoken, 1.0f, c, off) { it }
+            val stage = targetCache.stage()
+            try {
+                val speechSamples = 2400L
+                val pauseSamples = 24000L * 260L / 1000L
+                val totalSamples = speechSamples + pauseSamples
+                val dataBytes = writePcm16Wav(File(stage, ReaderChapterArtifact.WAV.nameOnServer), 24000, totalSamples.toInt())
+                File(stage, ReaderChapterArtifact.INDEX.nameOnServer).writeText("0\t0\t$speechSamples\n", Charsets.UTF_8)
+                File(stage, ReaderChapterArtifact.READY.nameOnServer)
+                    .writeText("version=2\nsampleRate=24000\ndataBytes=$dataBytes\nblockCount=1\n", Charsets.UTF_8)
+                val published = targetCache.publish(
+                    stagedWav = File(stage, ReaderChapterArtifact.WAV.nameOnServer),
+                    job = job,
+                    onCommit = onCommit,
+                    checkActive = {},
+                )
+                if (withSidecar) {
+                    OfflineAudioCache.timingSidecarFileFor(published).writeText("""{"version":1}""", Charsets.UTF_8)
+                }
+                return published
+            } finally {
+                stage.deleteRecursively()
+            }
+        }
+
+        // 1. Three identical saves settle at exactly one usable generation.
+        val wav1 = publishServerSave()
+        val wav2 = publishServerSave()
+        val wav3 = publishServerSave()
+        assertNotEquals(wav1, wav2)
+        assertNotEquals(wav2, wav3)
+        assertFalse(wav1.exists())
+        assertFalse(wav2.exists())
+        assertTrue(wav3.exists())
+        val summary = OfflineStorageManager.scan(listOf(dir), currentRecipeHex = "local-hex").single()
+        assertEquals(1, summary.validChapterCount)
+        assertEquals(0L, summary.staleBytes)
+        val oneSetBytes = listOf(
+            wav3,
+            OfflineAudioCache.indexFileFor(wav3),
+            OfflineAudioCache.readyFileFor(wav3),
+        ).sumOf { it.length() }
+        assertEquals(oneSetBytes, summary.validBytes)
+        assertEquals(wav3, ReaderChapterCache(dir, "book1", 0, origin, 1.0f, blocks, singleVoiceProfile = profile).find())
+
+        // 2. Pre-existing accumulated identical server generations (with optional sidecar) are flagged stale & pruned.
+        val prefixHex = wav3.name.substringAfter("_ch0_").substring(0, 40)
+        val dupDir = tmp.newFolder("r788_preexisting")
+        fun copyIntoDup(src: File, targetName: String, mtimeMs: Long): File {
+            val dstWav = File(dupDir, targetName)
+            src.copyTo(dstWav)
+            OfflineAudioCache.indexFileFor(src).copyTo(OfflineAudioCache.indexFileFor(dstWav))
+            OfflineAudioCache.readyFileFor(src).copyTo(OfflineAudioCache.readyFileFor(dstWav))
+            OfflineAudioCache.timingSidecarFileFor(dstWav).writeText("""{"version":1}""", Charsets.UTF_8)
+            listOf(dstWav, OfflineAudioCache.indexFileFor(dstWav), OfflineAudioCache.readyFileFor(dstWav), OfflineAudioCache.timingSidecarFileFor(dstWav))
+                .forEach { it.setLastModified(mtimeMs) }
+            return dstWav
+        }
+        val d1 = copyIntoDup(wav3, "book1_ch0_${prefixHex}${"1".repeat(40)}.wav", 1_700_000_001_000L)
+        val d2 = copyIntoDup(wav3, "book1_ch0_${prefixHex}${"2".repeat(40)}.wav", 1_700_000_002_000L)
+        val d3 = copyIntoDup(wav3, "book1_ch0_${prefixHex}${"3".repeat(40)}.wav", 1_700_000_003_000L)
+        val oneDupBytes = listOf(d3, OfflineAudioCache.indexFileFor(d3), OfflineAudioCache.readyFileFor(d3), OfflineAudioCache.timingSidecarFileFor(d3)).sumOf { it.length() }
+        val dupScan = OfflineStorageManager.scan(listOf(dupDir), currentRecipeHex = "local-hex").single()
+        assertEquals(1, dupScan.validChapterCount)
+        assertEquals(oneDupBytes, dupScan.validBytes)
+        assertEquals(oneDupBytes * 2L, dupScan.staleBytes)
+        val pruned = OfflineStorageManager.pruneStale(listOf(dupDir), currentRecipeHex = "local-hex")
+        assertEquals(8, pruned.deletedFiles)
+        assertFalse(d1.exists())
+        assertFalse(OfflineAudioCache.timingSidecarFileFor(d1).exists())
+        assertFalse(d2.exists())
+        assertFalse(OfflineAudioCache.timingSidecarFileFor(d2).exists())
+        assertTrue(d3.exists())
+        assertTrue(OfflineAudioCache.timingSidecarFileFor(d3).exists())
+        assertEquals(d3, ReaderChapterCache(dupDir, "book1", 0, origin, 1.0f, blocks, singleVoiceProfile = profile).find())
+    }
+
+    @Test
+    fun r788_distinctVoiceRecipeLegacySidecarAndFailedReplacePreservePriorAndLeasesDeferRemoval() {
+        val dir = tmp.newFolder("r788_protect")
+        val origin = ReaderOrigin.parse("https://fixture.test:9443")
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Тестовий абзац для захисту."))
+        val ch1Blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Інший розділ."))
+        val voiceA = ReaderVoice("holos-a", "recipe-a", "cpu", 24000, true)
+        val voiceB = ReaderVoice("holos-b", "recipe-b", "cpu", 24000, true)
+        val voiceARecipe2 = ReaderVoice("holos-a", "recipe-a2", "cpu", 24000, true)
+        val profileA = ReaderSingleVoiceProfile(voiceA.voice, voiceA.recipe, voiceA.sampleRate)
+        val profileB = ReaderSingleVoiceProfile(voiceB.voice, voiceB.recipe, voiceB.sampleRate)
+        val profileARecipe2 = ReaderSingleVoiceProfile(voiceARecipe2.voice, voiceARecipe2.recipe, voiceARecipe2.sampleRate)
+
+        fun publishFor(
+            targetDir: File,
+            chapterIndex: Int,
+            chapterBlocks: List<ReaderBlock>,
+            v: ReaderVoice,
+            singleProfile: ReaderSingleVoiceProfile?,
+            withSidecar: Boolean = false,
+            onCommit: (((() -> Unit) -> Boolean))? = null,
+        ): File {
+            val off = ReaderOfflineVoice(v, 2, 260, 2 * 1024 * 1024, 256, 1024, 16)
+            val caps = ReaderCapabilities(2000, v, off)
+            val cache = ReaderChapterCache(targetDir, "book1", chapterIndex, origin, 1.0f, chapterBlocks, singleVoiceProfile = singleProfile)
+            val job = ReaderChapterJob(chapterIndex, cache.spoken, 1.0f, caps, off) { it }
+            val stage = cache.stage()
+            try {
+                val speechSamples = 2400L
+                val pauseSamples = 24000L * 260L / 1000L
+                val dataBytes = writePcm16Wav(File(stage, ReaderChapterArtifact.WAV.nameOnServer), 24000, (speechSamples + pauseSamples).toInt())
+                File(stage, ReaderChapterArtifact.INDEX.nameOnServer).writeText("0\t0\t$speechSamples\n", Charsets.UTF_8)
+                File(stage, ReaderChapterArtifact.READY.nameOnServer)
+                    .writeText("version=2\nsampleRate=24000\ndataBytes=$dataBytes\nblockCount=1\n", Charsets.UTF_8)
+                val out = cache.publish(File(stage, ReaderChapterArtifact.WAV.nameOnServer), job, onCommit = onCommit, checkActive = {})
+                if (withSidecar) {
+                    OfflineAudioCache.timingSidecarFileFor(out).writeText("""{"version":1}""", Charsets.UTF_8)
+                }
+                return out
+            } finally {
+                stage.deleteRecursively()
+            }
+        }
+
+        // 1. Distinct voice & distinct recipe remain intact and reachable via Previous.
+        val wavA = publishFor(dir, 0, blocks, voiceA, profileA, withSidecar = true)
+        wavA.setLastModified(1_700_000_001_000L)
+        OfflineAudioCache.readyFileFor(wavA).setLastModified(1_700_000_001_000L)
+        val wavB = publishFor(dir, 0, blocks, voiceB, profileB)
+        wavB.setLastModified(1_700_000_002_000L)
+        OfflineAudioCache.readyFileFor(wavB).setLastModified(1_700_000_002_000L)
+        val wavA2 = publishFor(dir, 0, blocks, voiceARecipe2, profileARecipe2)
+        wavA2.setLastModified(1_700_000_003_000L)
+        OfflineAudioCache.readyFileFor(wavA2).setLastModified(1_700_000_003_000L)
+
+        OfflineStorageManager.pruneStale(listOf(dir), currentRecipeHex = "local-hex")
+        assertTrue(wavA.exists())
+        assertTrue(wavB.exists())
+        assertTrue(wavA2.exists())
+        val lookupB = ReaderChapterCache(dir, "book1", 0, origin, 1.0f, blocks, singleVoiceProfile = profileB)
+        assertEquals(wavB, lookupB.find())
+        assertEquals(wavA2, lookupB.findPreviousOrLegacy()?.wavFile)
+        val lookupA2 = ReaderChapterCache(dir, "book1", 0, origin, 1.0f, blocks, singleVoiceProfile = profileARecipe2)
+        assertEquals(wavA2, lookupA2.find())
+        assertEquals(wavB, lookupA2.findPreviousOrLegacy()?.wavFile)
+
+        // 2. Failed/cancelled replacement preserves existing audio and timing sidecar.
+        val failedDir = tmp.newFolder("r788_failed_replace")
+        val existing = publishFor(failedDir, 0, blocks, voiceA, profileA, withSidecar = true)
+        try {
+            publishFor(failedDir, 0, blocks, voiceA, profileA, onCommit = { false })
+        } catch (_: InterruptedIOException) {
+            // expected
+        }
+        assertTrue(existing.exists())
+        assertTrue(OfflineAudioCache.timingSidecarFileFor(existing).exists())
+        assertEquals(1, OfflineStorageManager.scan(listOf(failedDir), currentRecipeHex = "local-hex").single().validChapterCount)
+
+        // 3. Older copy WITH timing sidecar survives a newer equivalent copy WITHOUT timing sidecar.
+        val sidecarDir = tmp.newFolder("r788_sidecar_guard")
+        val withSc = publishFor(sidecarDir, 0, blocks, voiceA, profileA, withSidecar = true)
+        listOf(withSc, OfflineAudioCache.indexFileFor(withSc), OfflineAudioCache.readyFileFor(withSc), OfflineAudioCache.timingSidecarFileFor(withSc))
+            .forEach { it.setLastModified(1_700_000_001_000L) }
+        val withoutSc = publishFor(sidecarDir, 0, blocks, voiceA, profileA, withSidecar = false)
+        listOf(withoutSc, OfflineAudioCache.indexFileFor(withoutSc), OfflineAudioCache.readyFileFor(withoutSc))
+            .forEach { it.setLastModified(1_700_000_002_000L) }
+        assertTrue(withSc.exists())
+        assertTrue(withoutSc.exists())
+        OfflineStorageManager.pruneStale(listOf(sidecarDir), currentRecipeHex = "local-hex")
+        assertTrue(withSc.exists())
+        assertTrue(withoutSc.exists())
+
+        // 3b. Legacy unknown download (no offlineVoice/offlineRecipe/offlineSampleRate) survives verified single-voice save.
+        val legacyDir = tmp.newFolder("r788_legacy_unknown")
+        val legacyWav = publishFor(legacyDir, 0, blocks, voiceA, singleProfile = null)
+        OfflineAudioCache.readyFileFor(legacyWav).let { ready ->
+            ready.writeText(
+                ready.readLines(Charsets.UTF_8)
+                    .filterNot { it.startsWith("offlineVoice=") || it.startsWith("offlineRecipe=") || it.startsWith("offlineSampleRate=") }
+                    .joinToString("\n", postfix = "\n"),
+                Charsets.UTF_8,
+            )
+        }
+        listOf(legacyWav, OfflineAudioCache.indexFileFor(legacyWav), OfflineAudioCache.readyFileFor(legacyWav))
+            .forEach { it.setLastModified(1_700_000_001_000L) }
+        val verifiedWav = publishFor(legacyDir, 0, blocks, voiceA, singleProfile = profileA)
+        listOf(verifiedWav, OfflineAudioCache.indexFileFor(verifiedWav), OfflineAudioCache.readyFileFor(verifiedWav))
+            .forEach { it.setLastModified(1_700_000_002_000L) }
+        OfflineStorageManager.pruneStale(listOf(legacyDir), currentRecipeHex = "local-hex")
+        assertTrue(legacyWav.exists())
+        assertTrue(verifiedWav.exists())
+        assertEquals(legacyWav, ReaderChapterCache(legacyDir, "book1", 0, origin, 1.0f, blocks, singleVoiceProfile = profileA).findPreviousOrLegacy()?.wavFile)
+
+        // 4. Playback/export read lease defers removal; after release, duplicate WAV+idx+ready+sidecar are reclaimed
+        //    together without touching unrelated chapter 1.
+        val leaseDir = tmp.newFolder("r788_lease")
+        val ch1 = publishFor(leaseDir, 1, ch1Blocks, voiceA, profileA, withSidecar = true)
+        val gen1 = publishFor(leaseDir, 0, blocks, voiceA, profileA, withSidecar = true)
+        listOf(gen1, OfflineAudioCache.indexFileFor(gen1), OfflineAudioCache.readyFileFor(gen1), OfflineAudioCache.timingSidecarFileFor(gen1))
+            .forEach { it.setLastModified(1_700_000_001_000L) }
+        val gen2: File
+        OfflineStorageManager.acquireRead(gen1)!!.use {
+            gen2 = publishFor(leaseDir, 0, blocks, voiceA, profileA, withSidecar = false)
+            OfflineAudioCache.timingSidecarFileFor(gen2).writeText("""{"version":1}""", Charsets.UTF_8)
+            listOf(gen2, OfflineAudioCache.indexFileFor(gen2), OfflineAudioCache.readyFileFor(gen2), OfflineAudioCache.timingSidecarFileFor(gen2))
+                .forEach { it.setLastModified(1_700_000_002_000L) }
+            // Still leased -> both survive and prune skips all 4 files of gen1.
+            assertTrue(gen1.exists())
+            assertTrue(gen2.exists())
+            val skipped = OfflineStorageManager.pruneStale(listOf(leaseDir), currentRecipeHex = "local-hex")
+            assertEquals(4, skipped.skippedActiveFiles)
+            assertTrue(gen1.exists())
+            assertTrue(OfflineAudioCache.timingSidecarFileFor(gen1).exists())
+        }
+        // Lease released -> prune reclaims all 4 files of gen1 together without touching gen2 or ch1.
+        val reclaimed = OfflineStorageManager.pruneStale(listOf(leaseDir), currentRecipeHex = "local-hex")
+        assertEquals(4, reclaimed.deletedFiles)
+        assertFalse(gen1.exists())
+        assertFalse(OfflineAudioCache.indexFileFor(gen1).exists())
+        assertFalse(OfflineAudioCache.readyFileFor(gen1).exists())
+        assertFalse(OfflineAudioCache.timingSidecarFileFor(gen1).exists())
+        assertTrue(gen2.exists())
+        assertTrue(OfflineAudioCache.timingSidecarFileFor(gen2).exists())
+        assertTrue(ch1.exists())
+        assertTrue(OfflineAudioCache.timingSidecarFileFor(ch1).exists())
+        val afterScan = OfflineStorageManager.scan(listOf(leaseDir), currentRecipeHex = "local-hex").single()
+        assertEquals(2, afterScan.validChapterCount)
+        assertEquals(0L, afterScan.staleBytes)
+        assertEquals(gen2, ReaderChapterCache(leaseDir, "book1", 0, origin, 1.0f, blocks, singleVoiceProfile = profileA).find())
     }
 }
