@@ -498,4 +498,231 @@ class EpubParserNavigationTest {
             listOf(escapedTitle, cdataTitle, piTitle, cdataComment, angleTitle).forEach { it.delete() }
         }
     }
+
+    @Test
+    fun r748_ignoresXmlCommentsInOpfManifestAndSpineWhilePreservingLiveRepeats() {
+        fun buildEpub(
+            packageHeader: String = """<package version="3.0" xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/">""",
+            manifestExtraBefore: String = "",
+            manifestBody: String,
+            betweenManifestAndSpine: String = "",
+            spineAttrs: String = "",
+            spineBetweenAB: String = "",
+            spineAfterB: String = "",
+        ): File {
+            val tmp = File.createTempFile("r748_", ".epub")
+            ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                put("mimetype", "application/epub+zip")
+                put(
+                    "META-INF/container.xml",
+                    """<?xml version="1.0"?>
+                    <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                      <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                    </container>""".trimIndent(),
+                )
+                put(
+                    "OEBPS/content.opf",
+                    """<?xml version="1.0" encoding="utf-8"?>
+                    $packageHeader
+                      <metadata>
+                        <dc:title>Commented Spine Test</dc:title>
+                        <dc:creator>Author</dc:creator>
+                        <dc:language>uk</dc:language>
+                      </metadata>
+                      $manifestExtraBefore
+                      <manifest>
+                        $manifestBody
+                      </manifest>
+                      $betweenManifestAndSpine
+                      <spine $spineAttrs>
+                        <itemref idref="a"/>
+                        $spineBetweenAB
+                        <itemref idref="b"/>
+                        $spineAfterB
+                      </spine>
+                    </package>""".trimIndent(),
+                )
+                put(
+                    "OEBPS/nav.xhtml",
+                    """
+                    <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+                      <body>
+                        <nav epub:type="toc">
+                          <ol>
+                            <li><a href="a.xhtml">Chapter A</a></li>
+                            <li><a href="b.xhtml">Chapter B</a></li>
+                          </ol>
+                        </nav>
+                      </body>
+                    </html>
+                    """.trimIndent(),
+                )
+                put("OEBPS/a.xhtml", "<html><body><p>Alpha</p></body></html>")
+                put("OEBPS/b.xhtml", "<html><body><p>Beta</p></body></html>")
+                put("OEBPS/stale.xhtml", "<html><body><p>Stale</p></body></html>")
+            }
+            return tmp
+        }
+
+        val defaultManifest = """
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+        """.trimIndent()
+
+        val control = buildEpub(manifestBody = defaultManifest)
+        val commentedItemref = buildEpub(
+            manifestBody = defaultManifest,
+            spineBetweenAB = """<!-- <itemref idref="b"/> -->""",
+        )
+        val commentedSpineClose = buildEpub(
+            manifestBody = defaultManifest,
+            spineBetweenAB = """<!-- </spine> -->""",
+        )
+        val commentedManifestDuplicate = buildEpub(
+            manifestBody = """
+                <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                <!-- <item id="b" href="stale.xhtml" media-type="application/xhtml+xml"/> -->
+                <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+                <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+                <!-- <item id="b" href="stale.xhtml" media-type="application/xhtml+xml"/> -->
+                <!-- <item id="ghost" href="stale.xhtml" media-type="application/xhtml+xml"/> -->
+                <!-- </manifest> -->
+                <item id="c" href="a.xhtml" media-type="application/xhtml+xml"/>
+            """.trimIndent(),
+            manifestExtraBefore = """<!-- <manifest><item id="b" href="stale.xhtml" media-type="application/xhtml+xml"/></manifest> -->""",
+            betweenManifestAndSpine = """<!-- <spine page-progression-direction="rtl"><itemref idref="b"/></spine> -->""",
+            spineAttrs = """page-progression-direction="ltr" data-note="a>b"""",
+        )
+        val liveRepeatedItemref = buildEpub(
+            manifestBody = defaultManifest,
+            spineAfterB = """<itemref idref="b"/>""",
+        )
+
+        val files = listOf(control, commentedItemref, commentedSpineClose, commentedManifestDuplicate, liveRepeatedItemref)
+        try {
+            // 1. Control, commented <itemref>, and commented </spine> all yield [a, b], linear, TOC [0, 1],
+            //    and advancing from A reaches B once with no further linear chapter.
+            for ((label, file) in listOf(
+                "control" to control,
+                "commented_itemref" to commentedItemref,
+                "commented_spine_close" to commentedSpineClose,
+            )) {
+                val meta = EpubStreamingParser.parsePackage(file)
+                assertEquals("$label spine ids", listOf("a", "b"), meta.spine.map { it.id })
+                assertEquals("$label spine hrefs", listOf("OEBPS/a.xhtml", "OEBPS/b.xhtml"), meta.spine.map { it.href })
+                assertTrue("$label linear items", meta.spine.all { it.linear })
+                assertEquals("$label toc indices", listOf(0, 1), meta.toc.map { it.spineIndex })
+                assertEquals("$label open B from TOC", "OEBPS/b.xhtml", meta.spine[meta.toc[1].spineIndex].href)
+                assertEquals("$label advance A->B", 1, BookmarkRemapper.nextLinearIndex(meta.spine, 0, 1))
+                assertEquals("$label end after B", null, BookmarkRemapper.nextLinearIndex(meta.spine, 1, 1))
+            }
+
+            // 2. Commented duplicate manifest items and commented section boundaries cannot hijack live items or direction.
+            val dupMeta = EpubStreamingParser.parsePackage(commentedManifestDuplicate)
+            assertEquals(listOf("a", "b"), dupMeta.spine.map { it.id })
+            assertEquals(listOf("OEBPS/a.xhtml", "OEBPS/b.xhtml"), dupMeta.spine.map { it.href })
+            assertEquals(listOf(0, 1), dupMeta.toc.map { it.spineIndex })
+            assertEquals(TextDirectionHint.LTR, dupMeta.pageProgressionDirection)
+            assertEquals(PageProgressionDirection.LTR, dupMeta.rendition.pageProgressionDirection)
+
+            // 3. Genuine repeated live <itemref> still produces two occurrences of b in spine order.
+            val repeatMeta = EpubStreamingParser.parsePackage(liveRepeatedItemref)
+            assertEquals(listOf("a", "b", "b"), repeatMeta.spine.map { it.id })
+            assertEquals(listOf("OEBPS/a.xhtml", "OEBPS/b.xhtml", "OEBPS/b.xhtml"), repeatMeta.spine.map { it.href })
+            assertEquals(listOf(0, 1, 2), repeatMeta.spine.map { it.index })
+            assertEquals(listOf(0, 1), repeatMeta.toc.map { it.spineIndex })
+            assertEquals(1, BookmarkRemapper.nextLinearIndex(repeatMeta.spine, 0, 1))
+            assertEquals(2, BookmarkRemapper.nextLinearIndex(repeatMeta.spine, 1, 1))
+            assertEquals(null, BookmarkRemapper.nextLinearIndex(repeatMeta.spine, 2, 1))
+        } finally {
+            files.forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun r748_commentAwareOpfParsingScalesLinearlyOnLargePackages() {
+        fun buildLargeOpfEpub(chapterCount: Int): File {
+            val tmp = File.createTempFile("r748_large_${chapterCount}_", ".epub")
+            ZipOutputStream(tmp.outputStream()).use { zos ->
+                fun put(name: String, content: String) {
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                val manifestSb = StringBuilder(chapterCount * 160)
+                val spineSb = StringBuilder(chapterCount * 96)
+                manifestSb.append("""<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>""").append('\n')
+                for (i in 0 until chapterCount) {
+                    if (i % 5 == 0) {
+                        manifestSb.append("""<!-- <item id="c$i" href="stale_$i.xhtml" media-type="application/xhtml+xml"/> </manifest> -->""").append('\n')
+                        spineSb.append("""<!-- <itemref idref="c$i"/> </spine> -->""").append('\n')
+                    }
+                    manifestSb.append("""<item id="c$i" href="c$i.xhtml" media-type="application/xhtml+xml"/>""").append('\n')
+                    spineSb.append("""<itemref idref="c$i"/>""").append('\n')
+                }
+                put("mimetype", "application/epub+zip")
+                put(
+                    "META-INF/container.xml",
+                    """<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""",
+                )
+                put(
+                    "OEBPS/content.opf",
+                    """<?xml version="1.0" encoding="utf-8"?>
+                    <package version="3.0" xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/">
+                      <metadata><dc:title>Scale $chapterCount</dc:title><dc:creator>Bench</dc:creator></metadata>
+                      <manifest>$manifestSb</manifest>
+                      <spine>$spineSb</spine>
+                    </package>""".trimIndent(),
+                )
+                put(
+                    "OEBPS/nav.xhtml",
+                    """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="c0.xhtml">First</a></li><li><a href="c${chapterCount - 1}.xhtml">Last</a></li></ol></nav></body></html>""",
+                )
+            }
+            return tmp
+        }
+
+        val warmup = buildLargeOpfEpub(400)
+        val n1 = 2000
+        val n2 = 4000
+        val small = buildLargeOpfEpub(n1)
+        val large = buildLargeOpfEpub(n2)
+        try {
+            // Warmup JIT
+            assertEquals(400, EpubStreamingParser.parsePackage(warmup).spine.size)
+
+            fun measureMs(file: File, expectedCount: Int): Double {
+                val runs = 3
+                var best = Long.MAX_VALUE
+                repeat(runs) {
+                    val t0 = System.nanoTime()
+                    val meta = EpubStreamingParser.parsePackage(file)
+                    val dt = System.nanoTime() - t0
+                    assertEquals(expectedCount, meta.spine.size)
+                    assertEquals(listOf(0, expectedCount - 1), meta.toc.map { it.spineIndex })
+                    assertEquals("OEBPS/c0.xhtml", meta.spine[0].href)
+                    assertEquals("OEBPS/c${expectedCount - 1}.xhtml", meta.spine[expectedCount - 1].href)
+                    if (dt < best) best = dt
+                }
+                return best / 1_000_000.0
+            }
+
+            val ms1 = measureMs(small, n1)
+            val ms2 = measureMs(large, n2)
+            // Doubling package size must stay near-linear (generous headroom for shared CI jitter, catches quadratic regressions).
+            assertTrue(
+                "Expected near-linear scaling: ${n1}ch=${"%.1f".format(ms1)}ms, ${n2}ch=${"%.1f".format(ms2)}ms",
+                ms2 <= ms1 * 4.5 + 50.0,
+            )
+            assertTrue("Expected large package parse < 2000ms, got ${"%.1f".format(ms2)}ms", ms2 < 2000.0)
+        } finally {
+            listOf(warmup, small, large).forEach { it.delete() }
+        }
+    }
 }

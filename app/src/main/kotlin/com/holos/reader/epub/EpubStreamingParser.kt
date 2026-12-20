@@ -37,15 +37,126 @@ object EpubStreamingParser {
                 ?: throw IllegalArgumentException("Invalid EPUB: missing OPF at $opfPath")
             val opfDir = parentDir(opfPath)
 
-            val packageTagStart = opfXml.indexOf("<package", ignoreCase = true)
-            val packageAttrs = if (packageTagStart >= 0) {
-                val gt = opfXml.indexOf('>', packageTagStart)
-                if (gt > packageTagStart) opfXml.substring(packageTagStart, gt) else ""
-            } else ""
+            // Single forward XML-aware pass over OPF for package, metadata bounds, manifest items, and spine itemrefs (#748).
+            var packageAttrs = ""
+            var seenPackage = false
+            var metadataDepth = 0
+            var seenMetadata = false
+            var metadataOpenEnd = -1
+            var metadataCloseStart = -1
+            var manifestDepth = 0
+            var seenManifest = false
+            var manifestClosed = false
+            var spineDepth = 0
+            var seenSpine = false
+            var spineClosed = false
+            var spineAttrs = ""
+
+            val manifest = HashMap<String, ManifestEntry>(1024)
+            var coverHref: String? = null
+            var navHref: String? = null
+            var ncxHref: String? = null
+            val spineItemRefAttrs = ArrayList<String>(256)
+
+            forEachXmlTagEvent(opfXml, 0, opfXml.length) { isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, tagStart, tagEnd ->
+                when {
+                    tagNameEquals(opfXml, nameStart, nameEnd, "package") -> {
+                        if (!isClosing && !seenPackage) {
+                            seenPackage = true
+                            packageAttrs = opfXml.substring(nameEnd, attrsEnd)
+                        }
+                    }
+                    tagNameEquals(opfXml, nameStart, nameEnd, "metadata") -> {
+                        if (!isClosing) {
+                            if (metadataDepth == 0 && !seenMetadata) {
+                                seenMetadata = true
+                                metadataOpenEnd = tagEnd
+                                if (isSelfClosing) {
+                                    metadataCloseStart = tagEnd
+                                } else {
+                                    metadataDepth = 1
+                                }
+                            } else if (metadataDepth > 0 && !isSelfClosing) {
+                                metadataDepth++
+                            }
+                        } else if (metadataDepth > 0) {
+                            metadataDepth--
+                            if (metadataDepth == 0 && metadataCloseStart < 0) {
+                                metadataCloseStart = tagStart
+                            }
+                        }
+                    }
+                    tagNameEquals(opfXml, nameStart, nameEnd, "manifest") -> {
+                        if (metadataDepth == 0 && spineDepth == 0) {
+                            if (!isClosing) {
+                                if (manifestDepth == 0 && !seenManifest) {
+                                    seenManifest = true
+                                    if (isSelfClosing) {
+                                        manifestClosed = true
+                                    } else {
+                                        manifestDepth = 1
+                                    }
+                                } else if (manifestDepth > 0 && !isSelfClosing) {
+                                    manifestDepth++
+                                }
+                            } else if (manifestDepth > 0) {
+                                manifestDepth--
+                                if (manifestDepth == 0) manifestClosed = true
+                            }
+                        }
+                    }
+                    tagNameEquals(opfXml, nameStart, nameEnd, "spine") -> {
+                        if (metadataDepth == 0) {
+                            if (!isClosing) {
+                                if (spineDepth == 0 && !seenSpine && !spineClosed) {
+                                    seenSpine = true
+                                    spineAttrs = opfXml.substring(nameEnd, attrsEnd)
+                                    if (isSelfClosing) {
+                                        spineClosed = true
+                                    } else {
+                                        spineDepth = 1
+                                    }
+                                } else if (spineDepth > 0 && !isSelfClosing) {
+                                    spineDepth++
+                                }
+                            } else if (spineDepth > 0) {
+                                spineDepth--
+                                if (spineDepth == 0) spineClosed = true
+                            }
+                        }
+                    }
+                    !isClosing && manifestDepth > 0 && spineDepth == 0 && !manifestClosed && tagNameEquals(opfXml, nameStart, nameEnd, "item") -> {
+                        val attrs = opfXml.substring(nameEnd, attrsEnd)
+                        val id = fastAttr(attrs, "id") ?: return@forEachXmlTagEvent
+                        val href = fastAttr(attrs, "href")?.let { splitRawHref(it).first } ?: return@forEachXmlTagEvent
+                        val mt = fastAttr(attrs, "media-type") ?: ""
+                        val props = fastAttr(attrs, "properties") ?: ""
+                        val fallback = fastAttr(attrs, "fallback")?.trim()?.takeIf { it.isNotEmpty() }
+                        val mediaOverlay = fastAttr(attrs, "media-overlay")?.trim()?.takeIf { it.isNotEmpty() }
+                        manifest[id] = ManifestEntry(id, href, mt, fallback, mediaOverlay)
+                        if (props.isNotEmpty()) {
+                            if (coverHref == null && hasToken(props, "cover-image")) coverHref = href
+                            if (navHref == null && hasToken(props, "nav")) navHref = href
+                        }
+                        if (ncxHref == null && (mt.equals("application/x-dtbncx+xml", ignoreCase = true) || href.endsWith(".ncx", ignoreCase = true))) {
+                            ncxHref = href
+                        }
+                    }
+                    !isClosing && spineDepth > 0 && !spineClosed && tagNameEquals(opfXml, nameStart, nameEnd, "itemref") -> {
+                        spineItemRefAttrs.add(opfXml.substring(nameEnd, attrsEnd))
+                    }
+                }
+            }
+
             val uniqueIdAttr = fastAttr(packageAttrs, "unique-identifier")?.trim()?.takeIf { it.isNotEmpty() }
 
-            val metaEnd = opfXml.indexOf("</metadata>", ignoreCase = true).let { if (it > 0) it + 11 else minOf(opfXml.length, 32768) }
-            val metaChunk = stripXmlCommentsOutsideCdata(opfXml.substring(0, metaEnd))
+            val metaSliceStart = if (metadataOpenEnd >= 0) metadataOpenEnd else 0
+            val metaSliceEnd = when {
+                metadataCloseStart >= metaSliceStart -> metadataCloseStart
+                metadataOpenEnd >= 0 -> opfXml.length
+                else -> minOf(opfXml.length, 32768)
+            }
+            val metaChunk = stripXmlCommentsOutsideCdata(opfXml.substring(metaSliceStart, metaSliceEnd))
 
             // Parse EPUB 3 <meta refines="#id" property="...">value</meta>, collection/series metadata (#191),
             // OPF 2 <meta name="calibre:series" .../>, and EPUB Accessibility 1.1 metadata (#209)
@@ -210,33 +321,6 @@ object EpubStreamingParser {
                 identifierEntries.firstOrNull { it.first == targetId }?.second
             } ?: identifiers.firstOrNull()
 
-            // Fast linear scan for <item ...> inside <manifest> (handles 10,000+ items in ~20 ms)
-            val manifest = HashMap<String, ManifestEntry>(1024)
-            var coverHref: String? = null
-            var navHref: String? = null
-            var ncxHref: String? = null
-
-            val manifestStart = opfXml.indexOf("<manifest", ignoreCase = true).coerceAtLeast(0)
-            val manifestEnd = opfXml.indexOf("</manifest>", manifestStart, ignoreCase = true)
-                .let { if (it > manifestStart) it else opfXml.length }
-
-            scanTags(opfXml, manifestStart, manifestEnd, "item") { attrs ->
-                val id = fastAttr(attrs, "id") ?: return@scanTags
-                val href = fastAttr(attrs, "href")?.let { splitRawHref(it).first } ?: return@scanTags
-                val mt = fastAttr(attrs, "media-type") ?: ""
-                val props = fastAttr(attrs, "properties") ?: ""
-                val fallback = fastAttr(attrs, "fallback")?.trim()?.takeIf { it.isNotEmpty() }
-                val mediaOverlay = fastAttr(attrs, "media-overlay")?.trim()?.takeIf { it.isNotEmpty() }
-                manifest[id] = ManifestEntry(id, href, mt, fallback, mediaOverlay)
-                if (props.isNotEmpty()) {
-                    if (coverHref == null && hasToken(props, "cover-image")) coverHref = href
-                    if (navHref == null && hasToken(props, "nav")) navHref = href
-                }
-                if (ncxHref == null && (mt.equals("application/x-dtbncx+xml", ignoreCase = true) || href.endsWith(".ncx", ignoreCase = true))) {
-                    ncxHref = href
-                }
-            }
-
             // EPUB 2 <meta name="cover" content="id"/> fallback
             if (coverHref == null) {
                 scanTags(metaChunk, 0, metaChunk.length, "meta") { attrs ->
@@ -248,22 +332,16 @@ object EpubStreamingParser {
             }
             val coverPath = coverHref?.let { resolvePath(opfDir, it) }
 
-            // Fast linear scan for <itemref ...> inside <spine> with manifest fallback chain + cycle detection (#184)
-            val spineStart = opfXml.indexOf("<spine", manifestEnd.coerceAtMost(opfXml.length), ignoreCase = true)
-                .let { if (it >= 0) it else 0 }
-            val spineTagEnd = opfXml.indexOf('>', spineStart).let { if (it > spineStart) it else spineStart }
-            val spineAttrs = if (spineTagEnd > spineStart) opfXml.substring(spineStart, spineTagEnd) else ""
-            val renditionPageProgression = PageProgressionDirection.parse(fastAttr(spineAttrs, "page-progression-direction"))
-            val spineEnd = opfXml.indexOf("</spine>", spineStart, ignoreCase = true)
-                .let { if (it > spineStart) it else opfXml.length }
-            val spineOpenAttrs = if (spineTagEnd > spineStart + 6) opfXml.substring(spineStart + 6, spineTagEnd) else ""
-            val pageProgressionDirection = when (fastAttr(spineOpenAttrs, "page-progression-direction")?.trim()?.lowercase()) {
+            // Resolve active <spine> direction and live <itemref>s collected in the single OPF pass (#184, #748)
+            val rawPageProgression = fastAttr(spineAttrs, "page-progression-direction")
+            val renditionPageProgression = PageProgressionDirection.parse(rawPageProgression)
+            val pageProgressionDirection = when (rawPageProgression?.trim()?.lowercase()) {
                 "rtl" -> TextDirectionHint.RTL
                 "ltr" -> TextDirectionHint.LTR
                 else -> TextDirectionHint.AUTO
             }
 
-            val spine = ArrayList<SpineItem>(256)
+            val spine = ArrayList<SpineItem>(spineItemRefAttrs.size.coerceAtLeast(16))
             val spineIndexByHref = HashMap<String, Int>(512)
             val spineIndexByHrefLower = HashMap<String, Int>(512)
             val spineLinearByHref = HashMap<String, Boolean>(512)
@@ -284,11 +362,11 @@ object EpubStreamingParser {
                 }
             }
 
-            scanTags(opfXml, spineStart, spineEnd, "itemref") { attrs ->
-                val idref = fastAttr(attrs, "idref") ?: return@scanTags
+            for (attrs in spineItemRefAttrs) {
+                val idref = fastAttr(attrs, "idref") ?: continue
                 val isLinear = !fastAttr(attrs, "linear").equals("no", ignoreCase = true)
                 val itemrefOverride = EpubFixedLayout.parseSpineProperties(fastAttr(attrs, "properties"))
-                val item = manifest[idref] ?: return@scanTags
+                val item = manifest[idref] ?: continue
                 val effectiveItem = resolveManifestFallback(
                     start = item,
                     manifest = manifest,
@@ -2260,21 +2338,140 @@ object EpubStreamingParser {
         }
     }
 
-    private inline fun scanTags(xml: String, start: Int, end: Int, tagName: String, onTag: (String) -> Unit) {
-        val openPrefix = "<$tagName"
-        var pos = start
-        while (pos < end) {
-            val idx = xml.indexOf(openPrefix, pos, ignoreCase = true)
-            if (idx < 0 || idx >= end) break
-            val afterName = idx + openPrefix.length
-            if (afterName < end && !xml[afterName].isWhitespace() && xml[afterName] != '>' && xml[afterName] != '/') {
-                pos = afterName
+    private fun tagNameEquals(xml: String, nameStart: Int, nameEnd: Int, expected: String): Boolean =
+        nameEnd - nameStart == expected.length && xml.regionMatches(nameStart, expected, 0, expected.length, ignoreCase = true)
+
+    private fun findTagEnd(xml: String, from: Int, limit: Int): Int {
+        var quote = '\u0000'
+        var i = from
+        while (i < limit) {
+            val ch = xml[i]
+            if (quote != '\u0000') {
+                if (ch == quote) quote = '\u0000'
+            } else {
+                when (ch) {
+                    '"', '\'' -> quote = ch
+                    '>' -> return i
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun findDeclarationEnd(xml: String, from: Int, limit: Int): Int {
+        var quote = '\u0000'
+        var bracketDepth = 0
+        var i = from
+        while (i < limit) {
+            if (quote == '\u0000' && bracketDepth > 0 && i + 4 <= limit && xml.startsWith("<!--", i)) {
+                val commentEnd = xml.indexOf("-->", i + 4)
+                if (commentEnd < 0 || commentEnd + 3 > limit) return -1
+                i = commentEnd + 3
                 continue
             }
-            val close = xml.indexOf('>', afterName)
-            if (close < 0 || close > end) break
-            onTag(xml.substring(afterName, close))
-            pos = close + 1
+            val ch = xml[i]
+            if (quote != '\u0000') {
+                if (ch == quote) quote = '\u0000'
+            } else {
+                when (ch) {
+                    '"', '\'' -> quote = ch
+                    '[' -> bracketDepth++
+                    ']' -> if (bracketDepth > 0) bracketDepth--
+                    '>' -> if (bracketDepth == 0) return i
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    /**
+     * Single-pass linear XML tag scanner that skips comments (`<!--...-->`), CDATA sections
+     * (`<![CDATA[...]]>`), processing instructions (`<?...?>`), and declarations (`<!...>`)
+     * while respecting quoted attribute values so `>` inside attributes never terminates a tag.
+     */
+    private inline fun forEachXmlTagEvent(
+        xml: String,
+        start: Int = 0,
+        end: Int = xml.length,
+        onTag: (
+            isClosing: Boolean,
+            isSelfClosing: Boolean,
+            nameStart: Int,
+            nameEnd: Int,
+            attrsEnd: Int,
+            tagStart: Int,
+            tagEnd: Int,
+        ) -> Unit,
+    ) {
+        var pos = start
+        while (pos < end) {
+            val lt = xml.indexOf('<', pos)
+            if (lt < 0 || lt >= end) break
+            if (lt + 1 >= end) break
+            when (xml[lt + 1]) {
+                '!' -> {
+                    when {
+                        lt + 4 <= end && xml.startsWith("<!--", lt) -> {
+                            val commentEnd = xml.indexOf("-->", lt + 4)
+                            if (commentEnd < 0 || commentEnd + 3 > end) break
+                            pos = commentEnd + 3
+                        }
+                        lt + 9 <= end && xml.startsWith("<![CDATA[", lt) -> {
+                            val cdataEnd = xml.indexOf("]]>", lt + 9)
+                            if (cdataEnd < 0 || cdataEnd + 3 > end) break
+                            pos = cdataEnd + 3
+                        }
+                        else -> {
+                            val declEnd = findDeclarationEnd(xml, lt + 2, end)
+                            if (declEnd < 0) break
+                            pos = declEnd + 1
+                        }
+                    }
+                }
+                '?' -> {
+                    val piEnd = xml.indexOf("?>", lt + 2)
+                    if (piEnd < 0 || piEnd + 2 > end) break
+                    pos = piEnd + 2
+                }
+                else -> {
+                    val isClosing = xml[lt + 1] == '/'
+                    val nameStart = if (isClosing) lt + 2 else lt + 1
+                    var nameEnd = nameStart
+                    while (nameEnd < end) {
+                        val ch = xml[nameEnd]
+                        if (ch.isWhitespace() || ch == '>' || ch == '/') break
+                        nameEnd++
+                    }
+                    if (nameEnd == nameStart) {
+                        pos = lt + 1
+                        continue
+                    }
+                    val gt = findTagEnd(xml, nameEnd, end)
+                    if (gt < 0) break
+                    var attrsEnd = gt
+                    var isSelfClosing = false
+                    if (!isClosing) {
+                        var back = gt - 1
+                        while (back >= nameEnd && xml[back].isWhitespace()) back--
+                        if (back >= nameEnd && xml[back] == '/') {
+                            isSelfClosing = true
+                            attrsEnd = back
+                        }
+                    }
+                    onTag(isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, lt, gt + 1)
+                    pos = gt + 1
+                }
+            }
+        }
+    }
+
+    private inline fun scanTags(xml: String, start: Int, end: Int, tagName: String, onTag: (String) -> Unit) {
+        forEachXmlTagEvent(xml, start, end) { isClosing, _, nameStart, nameEnd, attrsEnd, _, _ ->
+            if (!isClosing && tagNameEquals(xml, nameStart, nameEnd, tagName)) {
+                onTag(xml.substring(nameEnd, attrsEnd))
+            }
         }
     }
 
