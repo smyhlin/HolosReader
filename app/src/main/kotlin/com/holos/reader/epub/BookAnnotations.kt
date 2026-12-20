@@ -93,8 +93,11 @@ object AnnotationSelection {
         fun isNotEmpty(): Boolean = end > start
     }
 
+    private fun isCombiningMark(c: Char): Boolean =
+        Character.getType(c).toByte() == Character.NON_SPACING_MARK
+
     private fun isWordChar(c: Char): Boolean =
-        c.isLetterOrDigit() || c == '\'' || c == '’' || c == 'ʼ' || c == '-'
+        c.isLetterOrDigit() || isCombiningMark(c) || c == '\'' || c == '’' || c == 'ʼ' || c == '-'
 
     /**
      * Clamps [rawStart, rawEnd) to safe UTF-16 boundaries and trims outer whitespace.
@@ -135,7 +138,7 @@ object AnnotationSelection {
         while (e < text.length && isWordChar(text[e])) e++
         // Trim stray leading/trailing hyphens or apostrophes
         while (s < e && !text[s].isLetterOrDigit()) s++
-        while (e > s && !text[e - 1].isLetterOrDigit()) e--
+        while (e > s && !text[e - 1].isLetterOrDigit() && !isCombiningMark(text[e - 1])) e--
         return normalizeUserRange(text, s, e)
     }
 

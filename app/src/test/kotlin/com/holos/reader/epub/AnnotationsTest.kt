@@ -220,6 +220,15 @@ class AnnotationsTest {
         assertNotNull(wordRange)
         assertEquals("п’ятеро", apostropheText.substring(wordRange!!.start, wordRange.end))
 
+        // Word selection retains combining stress marks (e.g. U+0301) inside and at the end of a word
+        val stressedText = "Це на́голос і рука́."
+        val stressedRange = AnnotationSelection.wordRangeAt(stressedText, stressedText.indexOf("рука"))
+        assertNotNull(stressedRange)
+        assertEquals("рука́", stressedText.substring(stressedRange!!.start, stressedRange.end))
+        val innerStressedRange = AnnotationSelection.wordRangeAt(stressedText, stressedText.indexOf("на"))
+        assertNotNull(innerStressedRange)
+        assertEquals("на́голос", stressedText.substring(innerStressedRange!!.start, innerStressedRange.end))
+
         // Narrowing CapturedNoteTarget to a custom phrase produces an exact locator
         val phrase = "вигадувати дотепні метафори"
         val pStart = longParagraph.indexOf(phrase)
