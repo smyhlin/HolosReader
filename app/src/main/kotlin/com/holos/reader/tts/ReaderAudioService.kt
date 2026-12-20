@@ -117,8 +117,11 @@ class ReaderAudioService : Service() {
                 }
 
                 override fun onStop() {
+                    val binding = snapshotOwnership()
                     focusAutoResume.clear()
-                    snapshotOwnership()?.controller?.stop()
+                    if (binding != null) {
+                        dispatchStop(expectedOwnershipGeneration = binding.generation)
+                    }
                     abandonAudioFocus()
                     releaseWakeLock()
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -212,16 +215,21 @@ class ReaderAudioService : Service() {
                 // satisfy the startForeground() contract before tearing down the service to avoid
                 // RemoteServiceException("Context.startForegroundService() did not then call Service.startForeground()").
                 ensureForegroundIfPending()
-                val binding = snapshotOwnership()
-                if (intent.hasExtra(EXTRA_OWNERSHIP_GEN) &&
-                    binding?.generation != intent.getLongExtra(EXTRA_OWNERSHIP_GEN, 0L)
-                ) return START_NOT_STICKY
-                if (intent.hasExtra(EXTRA_SESSION_GEN) &&
-                    (binding?.controller as? ReaderPlaybackController)?.currentSessionGeneration !=
+                val expectedOwnerGen = if (intent.hasExtra(EXTRA_OWNERSHIP_GEN)) {
+                    intent.getLongExtra(EXTRA_OWNERSHIP_GEN, 0L)
+                } else null
+                val expectedSessionGen = if (intent.hasExtra(EXTRA_SESSION_GEN)) {
                     intent.getLongExtra(EXTRA_SESSION_GEN, 0L)
-                ) return START_NOT_STICKY
+                } else null
+                val binding = snapshotOwnership()
+                if (binding != null && !dispatchStop(
+                        expectedOwnershipGeneration = expectedOwnerGen,
+                        expectedSessionGeneration = expectedSessionGen,
+                    )
+                ) {
+                    return START_NOT_STICKY
+                }
                 focusAutoResume.clear()
-                binding?.controller?.stop()
                 abandonAudioFocus()
                 releaseWakeLock()
                 if (isInForeground) {
@@ -554,6 +562,7 @@ class ReaderAudioService : Service() {
             val onSkipNext: (() -> Unit)?,
             val onSkipPrev: (() -> Unit)?,
             val onSeekFraction: ((Float) -> Unit)?,
+            val onStop: (() -> Unit)?,
             val onRetire: (() -> Unit)?,
         )
 
@@ -590,6 +599,7 @@ class ReaderAudioService : Service() {
             onSkipNext: (() -> Unit)? = null,
             onSkipPrev: (() -> Unit)? = null,
             onSeekFraction: ((Float) -> Unit)? = null,
+            onStop: (() -> Unit)? = null,
             onRetire: (() -> Unit)? = null,
         ): Long = synchronized(handoffLock) {
             val displaced: OwnershipBinding?
@@ -622,6 +632,7 @@ class ReaderAudioService : Service() {
                         onSkipNext = onSkipNext,
                         onSkipPrev = onSkipPrev,
                         onSeekFraction = onSeekFraction,
+                        onStop = onStop,
                         onRetire = onRetire,
                     )
                     if (activeHandoffGeneration == handoffGen) {
@@ -671,6 +682,28 @@ class ReaderAudioService : Service() {
             return true
         }
 
+        internal fun dispatchStop(
+            expectedOwnershipGeneration: Long? = null,
+            expectedSessionGeneration: Long? = null,
+        ): Boolean {
+            val binding = snapshotOwnership() ?: return false
+            if (expectedOwnershipGeneration != null && binding.generation != expectedOwnershipGeneration) {
+                return false
+            }
+            if (expectedSessionGeneration != null &&
+                (binding.controller as? ReaderPlaybackController)?.currentSessionGeneration != expectedSessionGeneration
+            ) {
+                return false
+            }
+            val stopAction = binding.onStop
+            if (stopAction != null) {
+                stopAction.invoke()
+            } else {
+                binding.controller.stop()
+            }
+            return true
+        }
+
         internal fun dispatchSeekToPosition(positionMs: Long): Boolean {
             val binding = snapshotOwnership() ?: return false
             val action = binding.onSeekFraction ?: return false
@@ -697,6 +730,7 @@ class ReaderAudioService : Service() {
                             onSkipNext = cur?.onSkipNext,
                             onSkipPrev = cur?.onSkipPrev,
                             onSeekFraction = cur?.onSeekFraction,
+                            onStop = if (cur?.controller === value) cur.onStop else null,
                             onRetire = if (cur?.controller === value) cur.onRetire else null,
                         )
                     }

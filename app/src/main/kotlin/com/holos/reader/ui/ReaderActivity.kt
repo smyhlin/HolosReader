@@ -2329,19 +2329,38 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
     }
 
-    private fun stopNarration() {
+    private fun stopNarration(
+        stopService: Boolean = true,
+        expectedOwnershipGen: Long? = null,
+    ) {
         val moCtrl = if (::mediaOverlayController.isInitialized) mediaOverlayController else null
         com.holos.reader.tts.ReaderNarrationStopCoordinator.stopActiveNarration(
             ttsController = if (::controller.isInitialized) controller else null,
             mediaOverlayController = moCtrl,
-            onBeforeStop = { cancelDelayedChapterPlayback() },
-            onStopServiceForOwner = { owner -> ReaderAudioService.stopIfOwner(this, owner) },
+            onBeforeStop = {
+                cancelDelayedChapterPlayback()
+                sessionTracker.setAudioBuffering(false)
+                sessionTracker.setAudioPlaying(false)
+            },
+            onStopServiceForOwner = { owner ->
+                if (stopService) {
+                    ReaderAudioService.stopIfOwner(
+                        this,
+                        owner,
+                        expectedOwnershipGeneration = expectedOwnershipGen,
+                    )
+                }
+            },
             onAfterStopUi = {
+                followAudio = true
+                updateFollowAudioChip()
                 miniPlayerPill.visibility = View.GONE
                 miniPlayBtn.setImageResource(R.drawable.ic_play)
+                miniPlayBtn.contentDescription = tr("Відтворити", "Play")
                 if (::audioSheet.isInitialized && audioSheet.isVisible()) {
                     audioSheet.updateState(activeBlockIndex.coerceAtLeast(0), isPlaying = false, isPaused = false)
                 }
+                saveProgress(activeBlockIndex.coerceAtLeast(0), com.holos.reader.tts.ProgressEvent.CHECKPOINT)
             },
         )
     }
@@ -2540,7 +2559,8 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
 
     private fun claimAudioServiceOwnership(owner: com.holos.reader.tts.MediaPlaybackController): Long {
         val isOverlay = ::mediaOverlayController.isInitialized && owner === mediaOverlayController
-        val expectedGenProvider = { if (isOverlay) activeOverlayOwnershipGen else activeTtsOwnershipGen }
+        val genHolder = java.util.concurrent.atomic.AtomicLong(0L)
+        val expectedGenProvider = { genHolder.get() }
         val gen = ReaderAudioService.claimOwnership(
             controller = owner,
             notificationTargetActivity = ReaderActivity::class.java,
@@ -2590,7 +2610,20 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     }
                 }
             },
+            onStop = {
+                val expectedGen = expectedGenProvider()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || !ReaderAudioService.isCurrentOwner(owner, expectedGen.takeIf { it > 0L })) {
+                        return@runOnUiThread
+                    }
+                    stopNarration(
+                        stopService = false,
+                        expectedOwnershipGen = expectedGen.takeIf { it > 0L },
+                    )
+                }
+            },
         )
+        genHolder.set(gen)
         if (isOverlay) {
             activeOverlayOwnershipGen = gen
         } else {
