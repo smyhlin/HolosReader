@@ -740,7 +740,9 @@ object DictionaryLookupDialog {
             val entry = res.entries.getOrNull(selectedEntryIndex)
             val word = res.query.trim().ifBlank { entry?.headword.orEmpty() }
             dialog.dismiss()
-            onAddToGlossary(word, entry?.definition.orEmpty())
+            val hint = listOfNotNull(entry?.definition, entry?.translation, entry?.example)
+                .firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            onAddToGlossary(word, hint)
         }
 
         reviewVocabBtn.setOnClickListener {
