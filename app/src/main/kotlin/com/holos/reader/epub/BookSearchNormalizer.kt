@@ -15,6 +15,7 @@ object BookSearchNormalizer {
     private const val COMBINING_ACUTE = '\u0301'
     private const val COMBINING_BREVE = '\u0306'
     private const val COMBINING_DIAERESIS = '\u0308'
+    private const val SOFT_HYPHEN = '\u00AD'
 
     data class NormalizedText(
         val text: String,
@@ -42,7 +43,7 @@ object BookSearchNormalizer {
         var i = 0
         while (i < raw.length) {
             val ch = raw[i]
-            if (ignoreCombiningAcute && ch == COMBINING_ACUTE) {
+            if (ch == SOFT_HYPHEN || (ignoreCombiningAcute && ch == COMBINING_ACUTE)) {
                 i++
                 continue
             }
@@ -82,7 +83,7 @@ object BookSearchNormalizer {
         var i = 0
         while (i < raw.length) {
             val ch = raw[i]
-            if (ignoreCombiningAcute && ch == COMBINING_ACUTE) {
+            if (ch == SOFT_HYPHEN || (ignoreCombiningAcute && ch == COMBINING_ACUTE)) {
                 i++
                 continue
             }
