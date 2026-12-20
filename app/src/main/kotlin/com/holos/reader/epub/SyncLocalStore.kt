@@ -517,6 +517,26 @@ object SyncLocalStore {
                     }
                 }
             }
+            // R665: Also schedule restoration for scopes with a positive last_own_event:<scope>
+            // push anchor even when the first pull never succeeded (absent/zero pull checkpoint).
+            db.rawQuery(
+                "SELECT key, value FROM sync_state WHERE key LIKE 'last_own_event:%'",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0) ?: continue
+                    val value = c.getString(1) ?: continue
+                    val seq = value.substringBefore(':').toLongOrNull() ?: 0L
+                    if (seq <= 0L) continue
+                    val scope = key.removePrefix("last_own_event:").trim()
+                    if (scope.isNotBlank()) {
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO sync_pending_rehydration(log_scope, book_sha256) VALUES (?, ?)",
+                            arrayOf<Any>(scope, sha),
+                        )
+                    }
+                }
+            }
             db.delete("sync_removed_books", "book_sha256 = ?", arrayOf(sha))
         }
     }
@@ -968,7 +988,7 @@ object SyncLocalStore {
                     put("kind", kind.code)
                     put("color_hex", colorHex)
                     put("note_text", noteText)
-                    put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
+                    put("quote", AnnotationQuoteRecovery.recoverFullQuote(quote, startOffset, endOffset, locatorJson))
                     put("spine_idx", spineIndex)
                     put("block_idx", blockIndex)
                     put("start_offset", startOffset)
@@ -987,7 +1007,7 @@ object SyncLocalStore {
             put("kind", kind.code)
             put("color_hex", colorHex)
             put("note_text", noteText)
-            put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
+            put("quote", AnnotationQuoteRecovery.recoverFullQuote(quote, startOffset, endOffset, locatorJson))
             put("spine_idx", spineIndex)
             put("block_idx", blockIndex)
             put("start_offset", startOffset)
@@ -1022,7 +1042,7 @@ object SyncLocalStore {
                 kind = AnnotationKind.fromCode(c.getString(2)),
                 colorHex = c.getString(3),
                 noteText = c.getString(4),
-                quote = c.getString(5),
+                quote = AnnotationQuoteRecovery.recoverFullQuote(c.getString(5), c.getInt(8), c.getInt(9), if (c.isNull(10)) null else c.getString(10)),
                 spineIndex = c.getInt(6),
                 blockIndex = c.getInt(7),
                 startOffset = c.getInt(8),

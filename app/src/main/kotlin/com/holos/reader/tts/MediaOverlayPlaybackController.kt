@@ -541,6 +541,7 @@ class MediaOverlayPlaybackController internal constructor(
      */
     fun seekToFraction(fraction: Float): Boolean {
         val doc = overlayDoc ?: return false
+        if (!EpubMediaOverlayParser.hasUnambiguousTimeline(doc, skipNotesEnabled)) return false
         val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
         val targetChapterMs = (total * fraction.coerceIn(0f, 1f)).toLong()
         return seekToChapterPositionMs(targetChapterMs)
@@ -551,10 +552,13 @@ class MediaOverlayPlaybackController internal constructor(
      */
     fun seekToChapterPositionMs(chapterPositionMs: Long): Boolean {
         val doc = overlayDoc ?: return false
+        if (!EpubMediaOverlayParser.hasUnambiguousTimeline(doc, skipNotesEnabled)) return false
+        val durations = EpubMediaOverlayParser.resolveClipDurationsMs(doc)
         val (clip, withinMs) = EpubMediaOverlayParser.findClipAtChapterPositionMs(
             clips = doc.clips,
             chapterPositionMs = chapterPositionMs,
             skipNotes = skipNotesEnabled,
+            resolvedDurationsMs = durations,
         ) ?: return false
         return seekToClip(clip.index, audioPositionMs = clip.clipBeginMs + withinMs, allowSkippable = true)
     }

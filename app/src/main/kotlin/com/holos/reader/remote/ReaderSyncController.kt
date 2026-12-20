@@ -432,6 +432,25 @@ private fun runSyncTask(appCtx: Context, block: (BookDatabase) -> SyncRunResult)
  * - Enqueues destination-scoped outbox events (#357) and reconciles deferred events on import (#337).
  */
 object ReaderSyncController {
+    private val annotationChangeListeners = java.util.concurrent.CopyOnWriteArraySet<(Set<String>) -> Unit>()
+    private val annotationChangeGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun currentAnnotationSyncGeneration(): Long = annotationChangeGeneration.get()
+
+    fun addAnnotationChangeListener(listener: (Set<String>) -> Unit) {
+        annotationChangeListeners.add(listener)
+    }
+
+    fun removeAnnotationChangeListener(listener: (Set<String>) -> Unit) {
+        annotationChangeListeners.remove(listener)
+    }
+
+    internal fun notifyAnnotationsChanged(bookIds: Set<String>) {
+        if (bookIds.isEmpty()) return
+        annotationChangeGeneration.incrementAndGet()
+        annotationChangeListeners.forEach { runCatching { it(bookIds) } }
+    }
+
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "holos-reading-sync").apply { isDaemon = true }
     }
