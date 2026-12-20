@@ -1405,6 +1405,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     controller.setSleepTimerMinutes(0)
                     controller.setAbLoop(-1, -1)
                 }
+                if (::audioSheet.isInitialized) audioSheet.clearAbLoopUi()
             },
         )
         audioSheet = AudioSheetController(this, prefs, object : AudioSheetController.Callbacks {
