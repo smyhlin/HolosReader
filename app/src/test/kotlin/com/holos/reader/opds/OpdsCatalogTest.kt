@@ -211,4 +211,65 @@ class OpdsCatalogTest {
         override fun getLocalCertificates(): Array<Certificate>? = null
         override fun getServerCertificates(): Array<Certificate>? = null
     }
+
+    @Test
+    fun r749_groupsComposedAndDecomposedUkrainianSeriesNames() {
+        val feed = """
+            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:dcterms="http://purl.org/dc/terms/">
+              <title>Test</title>
+              <entry>
+                <id>u1</id><title>Київ — Том 1</title>
+                <author><name>Автор</name></author>
+                <dcterms:isPartOf>Київ</dcterms:isPartOf>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="https://example.org/1.epub"/>
+              </entry>
+              <entry>
+                <id>u2</id><title>Київ — Том 2</title>
+                <author><name>Автор</name></author>
+                <dcterms:isPartOf>Київ</dcterms:isPartOf>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="https://example.org/2.epub"/>
+              </entry>
+              <entry>
+                <id>u3</id><title>Киів — Том 1</title>
+                <author><name>Автор</name></author>
+                <dcterms:isPartOf>Киів</dcterms:isPartOf>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="https://example.org/3.epub"/>
+              </entry>
+            </feed>
+        """.trimIndent()
+        val parsed = OpdsCatalog.feed(feed.byteInputStream(), URI("https://example.org/catalog.xml"))
+        val k1 = parseOpdsVolume(parsed.entries[0])!!.seriesKey
+        val k2 = parseOpdsVolume(parsed.entries[1])!!.seriesKey
+        val k3 = parseOpdsVolume(parsed.entries[2])!!.seriesKey
+        assertEquals("NFC-equal composed and decomposed series must share key", k1, k2)
+        assertTrue("Distinct letter і vs ї must stay separate", k1 != k3)
+    }
+
+    @Test
+    fun r702_wordBoundariesMatchSubtitlesAndExtrasWithoutMatchingSubstrings() {
+        val feed = """
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Test</title>
+              <entry>
+                <id>r1</id><title>River Vol. 1: Dawn</title>
+                <author><name>Author</name></author>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="https://example.org/r1.epub"/>
+              </entry>
+              <entry>
+                <id>r2</id><title>River — Epilogue</title>
+                <author><name>Author</name></author>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="https://example.org/r2.epub"/>
+              </entry>
+              <entry>
+                <id>r3</id><title>River — Bookcase</title>
+                <author><name>Author</name></author>
+                <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="https://example.org/r3.epub"/>
+              </entry>
+            </feed>
+        """.trimIndent()
+        val parsed = OpdsCatalog.feed(feed.byteInputStream(), URI("https://example.org/catalog.xml"))
+        assertEquals("river", parseOpdsVolume(parsed.entries[0])?.seriesKey)
+        assertEquals("river", parseOpdsVolume(parsed.entries[1])?.seriesKey)
+        assertNull("Bookcase must not match 'book' extra keyword", parseOpdsVolume(parsed.entries[2]))
+    }
 }
