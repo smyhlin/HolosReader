@@ -174,9 +174,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             paginatedController
         } else null
 
+    private fun isScrollingSurfaceVisible(): Boolean =
+        ::chapterPullLayout.isInitialized &&
+            chapterPullLayout.visibility == View.VISIBLE &&
+            !isPaginatedModeActive() &&
+            !(::fixedLayoutController.isInitialized && fixedLayoutController.isFixedLayoutActive)
+
+    private fun stopAutoScrollSilently() {
+        autoScrolling = false
+        autoScrollHandler.removeCallbacksAndMessages(null)
+    }
+
     private fun syncLayoutModeVisibility() {
         if (!::paginatedController.isInitialized || !::chapterPullLayout.isInitialized) return
         if (::fixedLayoutController.isInitialized && fixedLayoutController.isFixedLayoutActive) {
+            stopAutoScrollSilently()
             chapterPullLayout.visibility = View.GONE
             paginatedController.rootView.visibility = View.GONE
             return
@@ -185,6 +197,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         val wasPaginated = paginatedController.rootView.visibility == View.VISIBLE
         val anchor = currentAnchorBlock()
         if (paginated) {
+            stopAutoScrollSilently()
             chapterPullLayout.visibility = View.GONE
             paginatedController.rootView.visibility = View.VISIBLE
             paginatedController.syncStaticControlsVisibility()
@@ -437,8 +450,9 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     expectedRefreshGen = annotationRefreshGen.get(),
                     resolved = resolved,
                 )
-                if (committed && ::blocksAdapter.isInitialized) {
-                    blocksAdapter.notifyDataSetChanged()
+                if (committed) {
+                    if (::blocksAdapter.isInitialized) blocksAdapter.notifyDataSetChanged()
+                    if (::paginatedController.isInitialized) paginatedController.refreshVisibleBlocksInPlace()
                 }
             }
         }
@@ -1266,6 +1280,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             onToggleChrome = { toggleChromeVisibility() },
             onVisibilityChanged = { active ->
                 if (active) {
+                    stopAutoScrollSilently()
                     if (::paginatedController.isInitialized) {
                         paginatedController.rootView.visibility = View.GONE
                     }
@@ -5808,7 +5823,19 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                     prefs.readingRulerEnabled = !prefs.readingRulerEnabled
                     applyTheme()
                 },
-                IconMenuItem(R.drawable.ic_touch, tr("Автопрокрутка", "Auto-Scroll"), tr("Плавний скрол тексту", "Smooth continuous scrolling"), checked = autoScrolling) {
+                IconMenuItem(
+                    R.drawable.ic_touch,
+                    tr("Автопрокрутка", "Auto-Scroll"),
+                    if (isScrollingSurfaceVisible()) tr("Плавний скрол тексту", "Smooth continuous scrolling")
+                    else tr("Доступно лише в режимі прокрутки", "Available only in scrolling mode"),
+                    checked = isScrollingSurfaceVisible() && autoScrolling,
+                    enabled = isScrollingSurfaceVisible(),
+                    disabledExplanation = tr("Автопрокрутка доступна лише в режимі прокрутки", "Auto-scroll is only available in scrolling mode"),
+                    onDisabledClick = {
+                        stopAutoScrollSilently()
+                        Toast.makeText(this, tr("Автопрокрутка доступна лише в режимі прокрутки", "Auto-scroll is only available in scrolling mode"), Toast.LENGTH_SHORT).show()
+                    },
+                ) {
                     toggleAutoScroll()
                 },
                 IconMenuItem(R.drawable.ic_palette, tr("Темна тема", "Dark Theme"), tr("Активна: ${prefs.effectiveReaderTheme.label}", "Active: ${prefs.effectiveReaderTheme.labelEn}"), checked = darkOn) {
@@ -5830,13 +5857,21 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun toggleAutoScroll() {
+        if (!isScrollingSurfaceVisible()) {
+            stopAutoScrollSilently()
+            Toast.makeText(this, tr("Автопрокрутка доступна лише в режимі прокрутки", "Auto-scroll is only available in scrolling mode"), Toast.LENGTH_SHORT).show()
+            return
+        }
         autoScrolling = !autoScrolling
         autoScrollHandler.removeCallbacksAndMessages(null)
         if (autoScrolling) {
             Toast.makeText(this, tr("Автопрокрутка увімкнена", "Auto-scroll enabled"), Toast.LENGTH_SHORT).show()
             val runner = object : Runnable {
                 override fun run() {
-                    if (!autoScrolling) return
+                    if (!autoScrolling || !isScrollingSurfaceVisible()) {
+                        stopAutoScrollSilently()
+                        return
+                    }
                     if (scrubberPreview.active == null) blocksListView.smoothScrollBy(d(prefs.autoScrollSpeed), 30)
                     autoScrollHandler.postDelayed(this, 32)
                 }
