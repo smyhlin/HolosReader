@@ -288,6 +288,14 @@ object SyncLocalStore {
         db.execSQL("UPDATE sync_outbox SET parked_for_recovery = 1 WHERE event_id = ?", arrayOf(eventId))
     }
 
+    /** Isolates an oversized outbox row from batch selection without altering its ID or bytes (#691). */
+    internal fun isolateOversizedOutbox(db: SQLiteDatabase, eventId: String) {
+        db.execSQL("UPDATE sync_outbox SET parked_for_recovery = 3 WHERE event_id = ?", arrayOf(eventId))
+    }
+
+    internal fun listIsolatedOversizedOutbox(db: SQLiteDatabase, scope: String): List<SyncOutboxEvent> =
+        listOutboxRows(db, "destination_scope = ? AND parked_for_recovery = 3", arrayOf(scope))
+
     internal fun listParkedOutbox(db: SQLiteDatabase, scope: String): List<SyncOutboxEvent> =
         listOutboxRows(db, "destination_scope = ? AND parked_for_recovery = 1", arrayOf(scope))
 
@@ -774,6 +782,40 @@ object SyncLocalStore {
     internal fun getAnnotationOversizedBytes(db: SQLiteDatabase, scope: String, syncId: String): Int? =
         getState(db, "oversized_ann:$scope:$syncId")?.toIntOrNull()
 
+    internal fun setBookmarkOversizedBytes(db: SQLiteDatabase, scope: String, syncId: String, payloadBytes: Int?) {
+        val key = "oversized_bm:$scope:$syncId"
+        if (payloadBytes == null) {
+            db.delete("sync_state", "key = ?", arrayOf(key))
+        } else {
+            setState(db, key, payloadBytes.toString())
+        }
+    }
+
+    internal fun getBookmarkOversizedBytes(db: SQLiteDatabase, scope: String, syncId: String): Int? =
+        getState(db, "oversized_bm:$scope:$syncId")?.toIntOrNull()
+
+    internal fun getOversizedBookmarkIdsForBook(
+        db: SQLiteDatabase,
+        bookId: String,
+        scope: String? = null,
+    ): Set<Long> {
+        val out = HashSet<Long>()
+        val scopeFilter = if (scope.isNullOrBlank()) "" else " AND b.sync_owner_scope = ?"
+        val args = if (scope.isNullOrBlank()) arrayOf(bookId) else arrayOf(bookId, scope)
+        db.rawQuery(
+            """
+            SELECT b.id FROM bookmarks b
+            INNER JOIN sync_state s
+              ON s.key = ('oversized_bm:' || b.sync_owner_scope || ':' || b.sync_id)
+            WHERE b.book_id = ? AND b.sync_owner_scope IS NOT NULL AND b.sync_id IS NOT NULL$scopeFilter
+            """.trimIndent(),
+            args,
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.getLong(0))
+        }
+        return out
+    }
+
     fun ensureBookmarkSyncId(db: SQLiteDatabase, bookmarkId: Long): Pair<String, Long> {
         db.rawQuery(
             "SELECT sync_id, sync_revision FROM bookmarks WHERE id = ? LIMIT 1",
@@ -1196,6 +1238,7 @@ object SyncLocalStore {
     private fun canEditBinding(db: SQLiteDatabase, type: SyncEntityType, syncId: String, scope: String, proven: Boolean): Boolean =
         proven || hasPendingOutboxFor(db, type, syncId, scope) || blockingConflictId(db, type, syncId, scope) != null ||
             (type == SyncEntityType.ANNOTATION && getAnnotationOversizedBytes(db, scope, syncId) != null) ||
+            (type == SyncEntityType.BOOKMARK && getBookmarkOversizedBytes(db, scope, syncId) != null) ||
             (rebuildThrough(db, scope) != null && hasParkedOutboxFor(db, type, syncId, scope))
 
     private fun bindingFilter(ownerScope: String?): String =

@@ -49,6 +49,8 @@ class CriticalSyncIssuesTest {
         val chapterBlocks = HashMap<Pair<String, Int>, List<ReaderBlock>>()
         val deletedRevs = HashMap<Pair<SyncEntityType, String>, Long>()
         val oversizedAnnBytes = HashMap<Pair<String, String>, Int>()
+        val oversizedBmBytes = HashMap<Pair<String, String>, Int>()
+        val isolatedOutbox = LinkedHashMap<String, SyncOutboxEvent>()
         private var nextConflictId = 1L
         private val bookmarkSyncIds = HashMap<Long, String>()
         val annotationSyncIds = HashMap<Long, String>()
@@ -89,6 +91,9 @@ class CriticalSyncIssuesTest {
         override fun listOutbox(limit: Int, destinationScope: String): List<SyncOutboxEvent> =
             outbox.values.filter { it.destinationScope == destinationScope }.take(limit)
         override fun removeOutbox(eventId: String) { outbox.remove(eventId) }
+        override fun isolateOversizedOutbox(eventId: String) {
+            outbox.remove(eventId)?.let { isolatedOutbox[eventId] = it }
+        }
         override fun markOutboxSubmitted(eventId: String, baseRevision: Long?) {
             outbox[eventId]?.let {
                 outbox[eventId] = it.copy(submitted = true, baseRevision = baseRevision ?: it.baseRevision)
@@ -223,6 +228,11 @@ class CriticalSyncIssuesTest {
             if (payloadBytes == null) oversizedAnnBytes.remove(key) else oversizedAnnBytes[key] = payloadBytes
         }
         fun getAnnotationOversizedBytes(syncId: String, scope: String): Int? = oversizedAnnBytes[scope to syncId]
+        override fun setBookmarkOversizedBytes(scope: String, syncId: String, payloadBytes: Int?) {
+            val key = scope to syncId
+            if (payloadBytes == null) oversizedBmBytes.remove(key) else oversizedBmBytes[key] = payloadBytes
+        }
+        fun getBookmarkOversizedBytes(syncId: String, scope: String): Int? = oversizedBmBytes[scope to syncId]
     }
 
     private class RecordingServerTransport : SyncTransport {
@@ -2133,6 +2143,403 @@ class CriticalSyncIssuesTest {
         otherCoord.syncNow()
         assertTrue(otherStore.annotations.isEmpty())
         assertTrue(otherStore.bookmarks.isEmpty())
+    }
+
+    private class StrictPayloadLimitServer(
+        private val maxPayloadBytes: Int = SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES,
+    ) : SyncTransport {
+        private val inner = RecordingServerTransport()
+        private val seenEventIds = HashSet<String>()
+        val pushedBodies = ArrayList<String>()
+        val appliedEventIds = ArrayList<String>()
+        val rejectedBodies = ArrayList<String>()
+
+        @Suppress("UNCHECKED_CAST")
+        override fun pushEvents(bodyJson: String): SyncPushResponse {
+            val root = SyncWireCodec.parseJsonObject(bodyJson)!!
+            val events = root["events"] as List<Map<String, Any?>>
+            for (ev in events) {
+                val payload = ev["payload"] as? Map<String, Any?> ?: emptyMap()
+                val encoded = SyncWireCodec.encodeAny(payload)
+                if (encoded.toByteArray(Charsets.UTF_8).size > maxPayloadBytes) {
+                    rejectedBodies.add(bodyJson)
+                    throw ReaderApiException(ReaderApiProblem.SERVER, 400, errorCode = "payload_too_large")
+                }
+            }
+            val resp = inner.pushEvents(bodyJson)
+            pushedBodies.add(bodyJson)
+            for (ev in events) {
+                val eid = ev["eventId"] as String
+                if (seenEventIds.add(eid)) appliedEventIds.add(eid)
+            }
+            return resp
+        }
+
+        override fun pullEvents(sinceSeq: Long, limit: Int): SyncPullResponse = inner.pullEvents(sinceSeq, limit)
+    }
+
+    private fun strictPayloadLimitServer(
+        maxPayloadBytes: Int = SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES,
+    ): StrictPayloadLimitServer = StrictPayloadLimitServer(maxPayloadBytes)
+
+    private fun locatorSizedToExactPayloadBytes(
+        targetBytes: Int,
+        anchorFiller: String,
+        quote: String = "Text",
+        includeAnchor: Boolean = true,
+        hrefPrefix: String = "ch0.xhtml",
+    ): com.holos.reader.epub.PublicationLocator {
+        val base = com.holos.reader.epub.PublicationLocator(
+            publicationId = "b1",
+            contentSha256 = "a".repeat(64),
+            spineIndex = 0,
+            spineHref = hrefPrefix,
+            hrefOccurrence = 0,
+            blockIndex = 0,
+            anchorId = if (includeAnchor) "" else null,
+            startOffset = 0,
+            endOffset = quote.length,
+            quote = quote,
+            prefixContext = "pre ",
+            suffixContext = " suf",
+        )
+        val baseBytes = SyncWireCodec.encodeBookmarkPayload(0, 0, quote, base.toJson()).toByteArray(Charsets.UTF_8).size
+        val delta = targetBytes - baseBytes
+        require(delta >= 0) { "targetBytes=$targetBytes smaller than base=$baseBytes" }
+        // Each copy of anchorFiller is JSON-escaped inside locatorJson, then JSON-escaped again
+        // inside encodeBookmarkPayload's locatorJson string field.
+        val innerEscaped = SyncWireCodec.jsonStr(anchorFiller).drop(1).dropLast(1)
+        val doubleEscaped = SyncWireCodec.jsonStr(innerEscaped).drop(1).dropLast(1)
+        val unitBytes = doubleEscaped.toByteArray(Charsets.UTF_8).size
+        val repeatCount = if (unitBytes > 0) delta / unitBytes else 0
+        val padBytes = delta - repeatCount * unitBytes
+        val added = anchorFiller.repeat(repeatCount) + "z".repeat(padBytes)
+        val result = if (includeAnchor) {
+            base.copy(anchorId = added)
+        } else {
+            base.copy(spineHref = hrefPrefix + added)
+        }
+        val actual = SyncWireCodec.encodeBookmarkPayload(0, 0, quote, result.toJson()).toByteArray(Charsets.UTF_8).size
+        check(actual == targetBytes) { "Expected exact $targetBytes bytes for filler=$anchorFiller, got $actual" }
+        return result
+    }
+
+    @Test
+    fun r691_bookmarkPayloadExact32768And32769ByteBoundariesWithMultibyteAndEscaping() {
+        val patterns = listOf(
+            "ascii" to "a",
+            "cyrillic_2byte" to "ї",
+            "cjk_3byte" to "中",
+            "emoji_4byte" to "\uD83D\uDE00",
+            "escaped_quote_backslash" to "\"\\",
+            "escaped_newline_ctrl" to "\n\u0007",
+        )
+        for ((name, filler) in patterns) {
+            val exact = locatorSizedToExactPayloadBytes(32_768, filler, quote = "Текст \"1\"")
+            val exactWire = SyncWireCodec.encodeBookmarkPayloadForWire(0, 0, "Текст \"1\"", exact)
+            assertEquals("$name: exact 32768 must fit", 32_768, exactWire.toByteArray(Charsets.UTF_8).size)
+            val exactParsed = com.holos.reader.epub.PublicationLocator.fromJson(
+                SyncWireCodec.parseJsonObject(exactWire)!!["locatorJson"] as String,
+            )!!
+            assertEquals("$name: exact 32768 keeps anchorId", exact.anchorId, exactParsed.anchorId)
+
+            val overByOne = locatorSizedToExactPayloadBytes(32_769, filler, quote = "Текст \"1\"")
+            val rawOverBytes = SyncWireCodec.encodeBookmarkPayload(0, 0, "Текст \"1\"", overByOne.toJson())
+                .toByteArray(Charsets.UTF_8).size
+            assertEquals("$name: raw fixture must be 32769 bytes", 32_769, rawOverBytes)
+            val overWire = SyncWireCodec.encodeBookmarkPayloadForWire(0, 0, "Текст \"1\"", overByOne)
+            assertTrue("$name: 32769 drops optional frag to fit", SyncWireCodec.isPayloadWithinServerLimit(overWire))
+            val overParsed = com.holos.reader.epub.PublicationLocator.fromJson(
+                SyncWireCodec.parseJsonObject(overWire)!!["locatorJson"] as String,
+            )!!
+            assertNull("$name: dropped optional frag", overParsed.anchorId)
+            assertEquals("$name: quote context retained", "Текст \"1\"", overParsed.quote)
+            assertEquals("$name: prefix context retained", "pre ", overParsed.prefixContext)
+            assertEquals("$name: suffix context retained", " suf", overParsed.suffixContext)
+
+            // Same 32,768 vs 32,769 check when anchorId is absent (cannot shrink further)
+            val noFragExact = locatorSizedToExactPayloadBytes(32_768, filler, quote = "Text", includeAnchor = false)
+            val noFragExactWire = SyncWireCodec.encodeBookmarkPayloadForWire(0, 0, "Text", noFragExact)
+            assertEquals("$name noFrag: exact 32768 fits", 32_768, noFragExactWire.toByteArray(Charsets.UTF_8).size)
+
+            val noFragOver = locatorSizedToExactPayloadBytes(32_769, filler, quote = "Text", includeAnchor = false)
+            val noFragOverWire = SyncWireCodec.encodeBookmarkPayloadForWire(0, 0, "Text", noFragOver)
+            assertEquals("$name noFrag: 32769 stays oversized", 32_769, noFragOverWire.toByteArray(Charsets.UTF_8).size)
+        }
+    }
+
+    @Test
+    fun r691_longIdBookmarkDoesNotBlockPositionOrNoteAndSyncsWithoutFragment() {
+        val spine = listOf(SpineItem(0, "sp0", "ch0.xhtml", "application/xhtml+xml"))
+        val longId = "a".repeat(32_768)
+        val shortId = "b".repeat(16)
+        val blocks = listOf(
+            ReaderBlock(0, com.holos.reader.epub.BlockType.PARAGRAPH, "Text", anchorId = longId),
+            ReaderBlock(1, com.holos.reader.epub.BlockType.PARAGRAPH, "Control", anchorId = shortId),
+        )
+        val book = sampleBook()
+        val storeA = MemoryStore().apply {
+            books[book.bookId] = book
+            spines[book.bookId] = spine
+            chapterBlocks[book.bookId to 0] = blocks
+        }
+        val storeB = MemoryStore().apply {
+            books[book.bookId] = book
+            spines[book.bookId] = spine
+            chapterBlocks[book.bookId to 0] = blocks
+        }
+        var online = false
+        val server = strictPayloadLimitServer()
+        val coordA = ReaderSyncCoordinator("dev-a", "Phone A", storeA, { "s1" }) { if (online) server else null }
+        val coordB = ReaderSyncCoordinator("dev-b", "Phone B", storeB, { "s1" }) { server }
+
+        val longLoc = com.holos.reader.epub.PublicationLocatorResolver.capture(
+            book.bookId, book.contentSha256, spine, 0, blocks, 0, 0, 4,
+        )
+        val shortLoc = com.holos.reader.epub.PublicationLocatorResolver.capture(
+            book.bookId, book.contentSha256, spine, 0, blocks, 1, 0, 7,
+        )
+        assertEquals(longId, longLoc.anchorId)
+        assertEquals(shortId, shortLoc.anchorId)
+        // Confirm the raw encoded payload matches the issue report (> 32,768 bytes)
+        assertTrue(
+            SyncWireCodec.encodeBookmarkPayload(0, 0, "Text", longLoc.toJson()).toByteArray(Charsets.UTF_8).size > 32_768,
+        )
+
+        // Persist full local bookmarks untouched
+        storeA.upsertScopedBookmark("s1", "bm-1", book.bookId, 0, 0, "Text", longLoc.toJson(), 0L, 1_000L)
+        storeA.upsertScopedBookmark("s1", "bm-2", book.bookId, 0, 1, "Control", shortLoc.toJson(), 0L, 1_100L)
+
+        // Queue bookmark (long ID), control bookmark (16-letter ID), position, and note offline
+        coordA.queueBookmarkUpsert(book, 1L, 0, 0, "Text", longLoc, clientUpdatedAtMs = 1_000L, eventId = "ev-bm-long")
+        coordA.queueBookmarkUpsert(book, 2L, 0, 1, "Control", shortLoc, clientUpdatedAtMs = 1_100L, eventId = "ev-bm-short")
+        coordA.queuePositionUpdate(book, 0, 1, shortLoc, clientUpdatedAtMs = 1_200L, eventId = "ev-pos")
+        val ann = note("Hello note")
+        storeA.annotations["ann-1"] = ann
+        storeA.annotationSyncIds[ann.id] = "ann-1"
+        coordA.queueAnnotationUpsert(book, ann, clientUpdatedAtMs = 1_300L, eventId = "ev-note")
+
+        // Local long-ID bookmark still keeps its full 32,768-letter anchorId
+        assertEquals(
+            longId,
+            com.holos.reader.epub.PublicationLocator.fromJson(storeA.bookmarks["bm-1"]!!.locatorJson)!!.anchorId,
+        )
+
+        // Reconnect and sync twice
+        online = true
+        val first = coordA.syncNow() as SyncRunResult.Synced
+        assertEquals(4, first.applied)
+        assertEquals(0, first.conflicts)
+        assertTrue(storeA.outbox.isEmpty())
+        assertTrue(storeA.isolatedOutbox.isEmpty())
+
+        val second = coordA.syncNow() as SyncRunResult.Synced
+        assertEquals(0, second.pushed)
+        assertEquals(0, second.applied)
+        assertEquals(4, server.appliedEventIds.size)
+
+        // Device B receives position, note, and both bookmarks exactly once
+        val pullB = coordB.syncNow() as SyncRunResult.Synced
+        assertEquals(4, pullB.pulled)
+        assertEquals(0 to 1, storeB.getBookProgress(book.bookId))
+        assertEquals("Hello note", storeB.annotations["ann-1"]?.noteText)
+
+        val peerLongBm = storeB.bookmarks["bm-1"]!!
+        assertEquals(0, peerLongBm.chapterIndex)
+        assertEquals(0, peerLongBm.blockIndex)
+        val peerLongLoc = com.holos.reader.epub.PublicationLocator.fromJson(peerLongBm.locatorJson)!!
+        assertNull("Wire copy drops oversized optional frag", peerLongLoc.anchorId)
+        assertEquals("Text", peerLongLoc.quote)
+
+        val peerShortBm = storeB.bookmarks["bm-2"]!!
+        assertEquals(0, peerShortBm.chapterIndex)
+        assertEquals(1, peerShortBm.blockIndex)
+        assertEquals(shortId, com.holos.reader.epub.PublicationLocator.fromJson(peerShortBm.locatorJson)!!.anchorId)
+    }
+
+    @Test
+    fun r691_stillOversizedBookmarkWithoutFragmentStaysRecoverableWithoutBlocking() {
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val server = strictPayloadLimitServer()
+        val coordA = ReaderSyncCoordinator("dev-a", "Phone A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "Phone B", storeB, { "s1" }) { server }
+
+        val oversizedNoFrag = locatorSizedToExactPayloadBytes(32_769, "ї", quote = "Text", includeAnchor = false)
+        storeA.upsertScopedBookmark("s1", "bm-1", book.bookId, 0, 0, "Text", oversizedNoFrag.toJson(), 0L, 1_000L)
+
+        assertThrows(SyncPayloadTooLargeException::class.java) {
+            coordA.queueBookmarkUpsert(book, 1L, 0, 0, "Text", oversizedNoFrag, clientUpdatedAtMs = 1_000L)
+        }
+        assertTrue(storeA.outbox.isEmpty())
+        assertEquals(32_769, storeA.getBookmarkOversizedBytes("bm-1", "s1"))
+        // Local bookmark locator is completely preserved
+        assertEquals(oversizedNoFrag.toJson(), storeA.bookmarks["bm-1"]!!.locatorJson)
+
+        // Unrelated edits still sync cleanly
+        coordA.queuePositionUpdate(book, 0, 3, clientUpdatedAtMs = 1_100L, eventId = "ev-pos")
+        val ann = note("Still syncs")
+        storeA.annotations["ann-1"] = ann
+        storeA.annotationSyncIds[ann.id] = "ann-1"
+        coordA.queueAnnotationUpsert(book, ann, clientUpdatedAtMs = 1_200L, eventId = "ev-note")
+
+        val res = coordA.syncNow() as SyncRunResult.Synced
+        assertEquals(2, res.applied)
+        assertTrue(storeA.outbox.isEmpty())
+        val pullB = coordB.syncNow() as SyncRunResult.Synced
+        assertEquals(2, pullB.pulled)
+        assertEquals(0 to 3, storeB.getBookProgress(book.bookId))
+        assertEquals("Still syncs", storeB.annotations["ann-1"]?.noteText)
+
+        // Deleting the bookmark clears the oversized marker
+        coordA.queueBookmarkDelete(book, "bm-1", 0L, clientUpdatedAtMs = 1_300L, eventId = "ev-del")
+        assertNull(storeA.getBookmarkOversizedBytes("bm-1", "s1"))
+    }
+
+    @Test
+    fun r691_legacySubmittedOversizedRowIsolatedWithoutRewriteOrStarvation() {
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val storeB = MemoryStore().apply { books[book.bookId] = book }
+        val server = strictPayloadLimitServer()
+        val coordA = ReaderSyncCoordinator("dev-a", "Phone A", storeA, { "s1" }) { server }
+        val coordB = ReaderSyncCoordinator("dev-b", "Phone B", storeB, { "s1" }) { server }
+
+        // Seed 64 legacy submitted oversized rows to also verify batch selection never starves row #65+
+        val seededPayloads = LinkedHashMap<String, String>()
+        for (i in 1..64) {
+            val loc = com.holos.reader.epub.PublicationLocator(
+                publicationId = book.bookId,
+                contentSha256 = book.contentSha256,
+                spineIndex = 0,
+                spineHref = "ch0.xhtml",
+                blockIndex = 0,
+                anchorId = "a".repeat(32_768),
+                startOffset = 0,
+                endOffset = 4,
+                quote = "Text",
+            )
+            val payload = SyncWireCodec.encodeBookmarkPayload(0, 0, "Text", loc.toJson())
+            val eventId = "ev-legacy-$i"
+            val syncId = "bm-$i"
+            seededPayloads[eventId] = payload
+            storeA.upsertScopedBookmark("s1", syncId, book.bookId, 0, 0, "Text", loc.toJson(), 0L, 900L + i)
+            storeA.enqueueOutbox(
+                SyncOutboxEvent(
+                    eventId = eventId,
+                    entityType = SyncEntityType.BOOKMARK,
+                    syncId = syncId,
+                    bookId = book.bookId,
+                    bookSha256 = book.contentSha256,
+                    editionGroupId = book.editionGroupId,
+                    baseRevision = 0L,
+                    op = SyncOp.UPSERT,
+                    payloadJson = payload,
+                    clientUpdatedAtMs = 900L + i,
+                    destinationScope = "s1",
+                    submitted = true,
+                ),
+            )
+        }
+        // Valid edits queued after the 64 oversized submitted rows
+        coordA.queuePositionUpdate(book, 0, 2, clientUpdatedAtMs = 2_000L, eventId = "ev-pos")
+        val ann = note("After legacy oversized rows")
+        storeA.annotations["ann-1"] = ann
+        storeA.annotationSyncIds[ann.id] = "ann-1"
+        coordA.queueAnnotationUpsert(book, ann, clientUpdatedAtMs = 2_100L, eventId = "ev-note")
+
+        val first = coordA.syncNow() as SyncRunResult.Synced
+        assertEquals(2, first.applied)
+        assertTrue(server.rejectedBodies.isEmpty())
+        assertTrue(storeA.outbox.isEmpty())
+        assertEquals(64, storeA.isolatedOutbox.size)
+
+        // Every submitted oversized row must remain untouched byte-for-byte under its original eventId
+        for ((eventId, originalPayload) in seededPayloads) {
+            val isolated = storeA.isolatedOutbox[eventId]!!
+            assertEquals(eventId, isolated.eventId)
+            assertTrue(isolated.submitted)
+            assertEquals(originalPayload, isolated.payloadJson)
+            assertEquals(originalPayload.toByteArray(Charsets.UTF_8).size, storeA.getBookmarkOversizedBytes(isolated.syncId, "s1"))
+        }
+        // Local bookmarks retain their full 32,768-letter anchors
+        assertEquals(
+            "a".repeat(32_768),
+            com.holos.reader.epub.PublicationLocator.fromJson(storeA.bookmarks["bm-1"]!!.locatorJson)!!.anchorId,
+        )
+
+        // Second sync makes zero duplicate writes
+        val second = coordA.syncNow() as SyncRunResult.Synced
+        assertEquals(0, second.pushed)
+        assertEquals(0, second.applied)
+        assertEquals(2, server.appliedEventIds.size)
+
+        // Peer receives unrelated position and note exactly once
+        val pullB = coordB.syncNow() as SyncRunResult.Synced
+        assertEquals(2, pullB.pulled)
+        assertEquals(0 to 2, storeB.getBookProgress(book.bookId))
+        assertEquals("After legacy oversized rows", storeB.annotations["ann-1"]?.noteText)
+    }
+
+    @Test
+    fun r691_aggregateRequestLimitRemainsIndependentOfPerEventLimit() {
+        val book = sampleBook()
+        val storeA = MemoryStore().apply { books[book.bookId] = book }
+        val server = strictPayloadLimitServer()
+        val coordA = ReaderSyncCoordinator("dev-a", "Phone A", storeA, { "s1" }) { server }
+
+        for (i in 1..12) {
+            val ann = note("x".repeat(24_000) + "-$i")
+            val syncId = "ann-$i"
+            storeA.annotations[syncId] = ann
+            storeA.annotationSyncIds[i.toLong()] = syncId
+            coordA.queueAnnotationUpsert(book, ann.copy(id = i.toLong()), clientUpdatedAtMs = 1_000L + i, eventId = "ev-agg-$i")
+        }
+        val res = coordA.syncNow() as SyncRunResult.Synced
+        assertEquals(12, res.applied)
+        assertTrue("Expected >1 batch for ~288 KiB total", server.pushedBodies.size > 1)
+        for (body in server.pushedBodies) {
+            assertTrue(body.toByteArray(Charsets.UTF_8).size <= 262_144)
+        }
+    }
+
+    @Test
+    fun r691_preparePushBatchTerminatesEvenIfStoreCannotIsolateOversizedRows() {
+        val book = sampleBook()
+        val baseStore = MemoryStore().apply { books[book.bookId] = book }
+        // Wrap a store whose isolateOversizedOutbox/parkOutbox is a no-op (mirrors minimal fakes).
+        val nonIsolatingStore = object : SyncBookStore by baseStore {
+            override fun parkOutbox(eventId: String) = Unit
+            override fun isolateOversizedOutbox(eventId: String) = Unit
+        }
+        val server = strictPayloadLimitServer()
+        val coord = ReaderSyncCoordinator("dev-a", "Phone A", nonIsolatingStore, { "s1" }) { server }
+
+        val hugePayload = """{"noteText":"${"x".repeat(40_000)}"}"""
+        baseStore.enqueueOutbox(
+            SyncOutboxEvent(
+                eventId = "ev-stuck-1",
+                entityType = SyncEntityType.ANNOTATION,
+                syncId = "ann-stuck-1",
+                bookId = book.bookId,
+                bookSha256 = book.contentSha256,
+                editionGroupId = book.editionGroupId,
+                baseRevision = 0L,
+                op = SyncOp.UPSERT,
+                payloadJson = hugePayload,
+                clientUpdatedAtMs = 1_000L,
+                destinationScope = "s1",
+                submitted = true,
+            ),
+        )
+        coord.queuePositionUpdate(book, 0, 1, clientUpdatedAtMs = 1_100L, eventId = "ev-pos-ok")
+
+        val res = coord.syncNow() as SyncRunResult.Synced
+        assertEquals(1, res.applied)
+        assertTrue(server.rejectedBodies.isEmpty())
+        assertEquals(hugePayload, baseStore.outbox["ev-stuck-1"]?.payloadJson)
+        assertEquals(hugePayload.toByteArray(Charsets.UTF_8).size, baseStore.getAnnotationOversizedBytes("ann-stuck-1", "s1"))
     }
 
     private fun note(text: String) = BookAnnotation(
