@@ -285,4 +285,17 @@ class PublicationLocatorTest {
         ) { blocksShared }
         assertEquals(LocatorNavigationPlan.Unplaced("missing_locator"), unplacedNoLoc)
     }
+
+    @Test
+    fun r752_omitsOccWhenAbsentAndPreservesExplicitValues() {
+        val legacyJson = """{"v":1,"pub":"old-book","si":2,"href":"interlude.xhtml","bi":0,"unit":"utf16_code_unit","s":0,"e":4,"q":"Test"}"""
+        val parsedLegacy = PublicationLocator.fromJson(legacyJson)!!
+        org.junit.Assert.assertFalse("legacy locator without occ must have hasExplicitOccurrence=false", parsedLegacy.hasExplicitOccurrence)
+        val remapped = parsedLegacy.copy(publicationId = "new-book").toJson()
+        org.junit.Assert.assertFalse("remapped legacy locator must not synthesize occ", remapped.contains("\"occ\""))
+
+        val explicitZero = PublicationLocator.fromJson("""{"v":1,"pub":"old-book","si":1,"href":"interlude.xhtml","occ":0,"bi":0,"unit":"utf16_code_unit","s":0,"e":4,"q":"Test"}""")!!
+        assertTrue(explicitZero.hasExplicitOccurrence)
+        assertTrue(explicitZero.copy(publicationId = "new-book").toJson().contains("\"occ\":0"))
+    }
 }

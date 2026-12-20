@@ -43,7 +43,7 @@ data class PublicationLocator(
         if (contentSha256 != null) append(",\"sha\":").append(jsonStr(contentSha256))
         append(",\"si\":").append(spineIndex)
         append(",\"href\":").append(jsonStr(spineHref))
-        append(",\"occ\":").append(hrefOccurrence)
+        if (hasExplicitOccurrence) append(",\"occ\":").append(hrefOccurrence)
         append(",\"bi\":").append(blockIndex)
         if (anchorId != null) append(",\"frag\":").append(jsonStr(anchorId))
         append(",\"unit\":").append(jsonStr(offsetUnit.wireName))
