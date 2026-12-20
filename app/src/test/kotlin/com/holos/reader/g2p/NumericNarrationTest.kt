@@ -304,6 +304,19 @@ class NumericNarrationTest {
         check("2077-06-09", "дев'ятого червня дві тисячі сімдесят сьомого року")
     }
 
+    @Test
+    fun binaryDimensionsAndProductsPreserveSpokenSeparator() {
+        check("3×4 см", "три на чотири сантиметри")
+        check("3 × 4 см", "три на чотири сантиметри")
+        check("3x4 см", "три на чотири сантиметри")
+        check("3×4×5 см", "три на чотири на п'ять сантиметрів")
+        check("1920×1080", UkrainianTextNormalizer.normalize("1920 × 1080"))
+        check("2×3=6", UkrainianTextNormalizer.normalize("2 × 3 = 6").replace("три =", "три="))
+        // Unary multiplier controls preserved
+        check("Бонус ×3.", "Бонус на три.")
+        check("Бонус 3×.", "Бонус три ікс.")
+    }
+
     private fun check(input: String, expected: String) {
         assertEquals(input, expected, UkrainianTextNormalizer.normalize(input))
     }
