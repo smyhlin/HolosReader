@@ -1402,4 +1402,65 @@ class LocalAudiobookUnitTests {
         target.writeBytes(id3Hdr + frames + mpegAudio)
         return target
     }
+
+    @Test
+    fun serverDiedReleasesDeadPlayerAndRecreatesOnPlayAfterFocusGrant() {
+        val manifest = buildThreeTrackManifest(20_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val p = FakePlayerBackend(track.index, track.durationMs)
+                created.add(p)
+                return p
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r677",
+            bookFile = File("/tmp/book-r677.epub"),
+            initialManifest = manifest,
+            statePersistence = FakeStatePersistence(),
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        )
+        ctrl.startOrResume()
+        assertEquals(1, created.size)
+        val dead = created[0]
+        assertTrue(dead.isPlaying)
+        // Advance checkpoint and inject MEDIA_ERROR_SERVER_DIED (100)
+        dead.currentPositionMs = 12_000L
+        scheduler.fireOneTick()
+        scheduler.drainPosted()
+        dead.fireError(what = 100, extra = 0)
+        scheduler.drainPosted()
+        assertTrue("dead player must be released", dead.released)
+        assertEquals("must not auto-recreate before Play", 1, created.size)
+        assertFalse((!ctrl.isPaused && ctrl.isPlaying))
+        assertTrue(ctrl.isPaused)
+
+        // Denied focus on retry must not start playback
+        service.autoGrantFocus = false
+        assertTrue(ctrl.resumeIfPaused())
+        scheduler.drainPosted()
+        assertEquals(2, created.size)
+        assertFalse("must not start without focus", created[1].isPlaying)
+
+        // Grant focus on retry -> creates replacement and resumes
+        service.autoGrantFocus = true
+        ctrl.pauseIfPlaying(immediate = true)
+        assertTrue(ctrl.resumeIfPaused())
+        scheduler.drainPosted()
+        val live = created.last()
+        assertTrue("replacement must be playing after focus grant", live.isPlaying)
+        // Late error from dead player must not stop replacement
+        dead.fireError(what = 100, extra = 0)
+        scheduler.drainPosted()
+        assertTrue("late error from dead player must not stop replacement", live.isPlaying)
+        ctrl.stop()
+    }
 }

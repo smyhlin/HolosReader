@@ -701,10 +701,10 @@ class LocalAudiobookPlaybackController internal constructor(
     override fun resumeIfPaused(): Boolean {
         val resumed = synchronized(lock) {
             if (!playingFlag.get() || !pausedFlag.get()) return@synchronized false
-            hasAudioFocus = true
-            awaitingFocusGeneration = 0L
             val mp = player
             if (mp != null && isPrepared) {
+                hasAudioFocus = true
+                awaitingFocusGeneration = 0L
                 try {
                     commandSeq++
                     bindPlayerCallbacksLocked(mp, commandSeq)
@@ -1074,11 +1074,29 @@ class LocalAudiobookPlaybackController internal constructor(
     }
 
     private fun onPlayerError(originPlayer: AudiobookPlayerBackend, expectedSeq: Long, what: Int, extra: Int) {
+        val serverDied = what == MediaPlayer.MEDIA_ERROR_SERVER_DIED
         val isCurrent = synchronized(lock) {
-            player === originPlayer && commandSeq == expectedSeq
+            if (player !== originPlayer || commandSeq != expectedSeq) return@synchronized false
+            if (serverDied) {
+                commandSeq++
+                sessionCounter.incrementAndGet()
+                hasAudioFocus = false
+                awaitingFocusGeneration = 0L
+                releasePlayerLocked()
+                if (playingFlag.get()) pausedFlag.set(true)
+                syncTrackingAndAudioStateLocked(false)
+            }
+            true
         }
         if (!isCurrent) return
-        pauseIfPlaying(immediate = true)
+        if (serverDied) {
+            scheduler.removeCallbacks(tickRunnable)
+            persistState(syncCommit = true, event = ProgressEvent.CHECKPOINT, reachedEnd = false, flushTime = true)
+            refreshMediaService()
+            notifyListener()
+        } else {
+            pauseIfPlaying(immediate = true)
+        }
         listener?.onError("Playback error ($what/$extra)")
     }
 
