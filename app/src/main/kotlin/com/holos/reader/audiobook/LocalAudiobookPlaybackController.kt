@@ -421,21 +421,39 @@ class LocalAudiobookPlaybackController internal constructor(
             currentSpeed = saved.playbackSpeed.coerceIn(LocalAudiobookStateStore.MIN_SPEED, LocalAudiobookStateStore.MAX_SPEED)
             val useTrackAnchor = saved.trackIndex in manifest.tracks.indices &&
                 (saved.trackLocalMs >= 0L || manifest.tracks[saved.trackIndex].durationMs <= 0L)
-            val resolved = if (useTrackAnchor) {
-                AudiobookTimeline.resolveTrackTarget(
-                    manifest = manifest,
-                    trackIndex = saved.trackIndex,
-                    trackLocalMs = saved.trackLocalMs.coerceAtLeast(0L),
-                    chapterIndexHint = saved.chapterIndex,
-                )
+            val savedTrack = manifest.tracks.getOrNull(saved.trackIndex)
+            val preserveUnclampedLocal = useTrackAnchor &&
+                savedTrack != null &&
+                !savedTrack.missing &&
+                saved.trackLocalMs > savedTrack.durationMs &&
+                savedTrack.durationMs > 0L
+            if (preserveUnclampedLocal) {
+                val starts = AudiobookTimeline.trackGlobalStarts(manifest.tracks)
+                val localMs = saved.trackLocalMs.coerceAtLeast(0L)
+                val globalPos = starts[saved.trackIndex] + localMs
+                currentTrackIndex = saved.trackIndex
+                currentTrackLocalMs = localMs
+                currentGlobalPositionMs = globalPos
+                currentChapterIndex = saved.chapterIndex
+                    .takeIf { it in manifest.chapters.indices && manifest.chapters[it].trackIndex == saved.trackIndex }
+                    ?: AudiobookTimeline.chapterIndexAtPosition(manifest.chapters, saved.trackIndex, localMs, globalPos)
             } else {
-                AudiobookTimeline.resolveTarget(manifest, saved.globalPositionMs)
-            }
-            if (resolved != null) {
-                currentTrackIndex = resolved.trackIndex
-                currentTrackLocalMs = resolved.trackLocalMs
-                currentGlobalPositionMs = resolved.globalPositionMs
-                currentChapterIndex = resolved.chapterIndex
+                val resolved = if (useTrackAnchor) {
+                    AudiobookTimeline.resolveTrackTarget(
+                        manifest = manifest,
+                        trackIndex = saved.trackIndex,
+                        trackLocalMs = saved.trackLocalMs.coerceAtLeast(0L),
+                        chapterIndexHint = saved.chapterIndex,
+                    )
+                } else {
+                    AudiobookTimeline.resolveTarget(manifest, saved.globalPositionMs)
+                }
+                if (resolved != null) {
+                    currentTrackIndex = resolved.trackIndex
+                    currentTrackLocalMs = resolved.trackLocalMs
+                    currentGlobalPositionMs = resolved.globalPositionMs
+                    currentChapterIndex = resolved.chapterIndex
+                }
             }
         } else {
             val firstPlayable = manifest.tracks.indexOfFirst { !it.missing }.coerceAtLeast(0)
@@ -1070,7 +1088,7 @@ class LocalAudiobookPlaybackController internal constructor(
         return try {
             mp = playerFactory.createPrepared(bookFile, track)
             val measuredDur = mp.durationMs.coerceAtLeast(0L)
-            if (measuredDur > 0L && track.durationMs <= 0L) {
+            if (measuredDur > 0L && (track.durationMs <= 0L || measuredDur > track.durationMs)) {
                 updateTrackDurationInManifest(target.trackIndex, measuredDur)
             }
 
