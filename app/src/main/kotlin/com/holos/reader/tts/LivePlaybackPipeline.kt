@@ -28,11 +28,52 @@ internal class GenerationCounters {
     }
 }
 
+/**
+ * Per-occurrence timing holder for live narration (#790).
+ * Each produced live block occurrence gets a distinct instance so prefetching or repeating the
+ * same block index cannot overwrite or clear the timing track of the currently audible occurrence.
+ */
+internal class LiveBlockTimingHolder(
+    val occurrenceId: Long,
+    val blockIndex: Int,
+    initialTrack: BlockTimingTrack? = null,
+) {
+    @Volatile
+    var track: BlockTimingTrack? = initialTrack
+}
+
 /** Ordered PCM & boundary packets passed from producer threads to the PCM consumer. */
 internal sealed class PlaybackPacket {
-    data class Audio(val blockIndex: Int, val samples: FloatArray) : PlaybackPacket()
+    data class Audio(
+        val blockIndex: Int,
+        val samples: FloatArray,
+        val liveTiming: LiveBlockTimingHolder? = null,
+    ) : PlaybackPacket()
     data class BlockEnd(val blockIndex: Int, val speechFrames: Long) : PlaybackPacket()
     data object ChapterEnd : PlaybackPacket()
+}
+
+/**
+ * Processes [PlaybackPacket.BlockEnd] strictly after its buffered PCM.
+ * During starvation recovery the boundary stays queued behind prior audio; during startup
+ * any buffered pass is flushed before clearing the last-enqueued block marker so an immediate
+ * A–B repeat of the same block emits a fresh start marker.
+ */
+internal inline fun consumeBufferedBlockEnd(
+    packet: PlaybackPacket.BlockEnd,
+    recovering: Boolean,
+    playbackStarted: Boolean,
+    prebuffer: PlaybackPrefill<PlaybackPacket>,
+    flushPrebuffer: () -> Boolean,
+    resetLastEnqueuedBlock: () -> Unit,
+): Boolean {
+    if (recovering) {
+        prebuffer.add(packet)
+        return true
+    }
+    if (!playbackStarted && !flushPrebuffer()) return false
+    resetLastEnqueuedBlock()
+    return true
 }
 
 /** End of input alone never authorizes a chapter transition or consumes its sleep timer. */
@@ -651,6 +692,8 @@ internal class PcmConsumerEngine(
     private val beforeTrackPublish: (() -> Unit)? = null,
     private val syncWorkerFactory: ((() -> Boolean) -> Thread)? = null,
     private val onOutputFailure: (() -> Unit)? = null,
+    private val onBlockMarker: (blockIndex: Int, startFrame: Long) -> Unit = { _, _ -> },
+    private val onLiveBlockMarker: ((blockIndex: Int, startFrame: Long, liveTiming: LiveBlockTimingHolder?) -> Unit)? = null,
 ) {
     private val trackLock: Any = trackOwner?.lock ?: Any()
     private val framePosition = AudioTrackFramePosition()
@@ -673,6 +716,7 @@ internal class PcmConsumerEngine(
     private var playbackStarted = false
     private var recovering = false
     private var lastEnqueuedBlock = -1
+    private var lastEnqueuedLiveTiming: LiveBlockTimingHolder? = null
 
     private fun isCurrent(): Boolean = !sessionCancel.get() && activeGen.get() == gen
 
@@ -738,8 +782,12 @@ internal class PcmConsumerEngine(
 
     private fun writeAudioPacket(ap: PlaybackPacket.Audio): Boolean {
         if (!isCurrent()) return false
-        if (ap.blockIndex != lastEnqueuedBlock) {
+        val isNewOccurrence = ap.liveTiming != null && ap.liveTiming !== lastEnqueuedLiveTiming
+        if (ap.blockIndex != lastEnqueuedBlock || isNewOccurrence) {
             lastEnqueuedBlock = ap.blockIndex
+            lastEnqueuedLiveTiming = ap.liveTiming
+            onBlockMarker(ap.blockIndex, totalFramesWritten)
+            onLiveBlockMarker?.invoke(ap.blockIndex, totalFramesWritten, ap.liveTiming)
         }
         var offset = 0
         val total = ap.samples.size
@@ -779,7 +827,10 @@ internal class PcmConsumerEngine(
             if (!isCurrent()) return false
             when (packet) {
                 is PlaybackPacket.Audio -> if (!writeAudioPacket(packet)) return false
-                is PlaybackPacket.BlockEnd -> lastEnqueuedBlock = -1
+                is PlaybackPacket.BlockEnd -> {
+                    lastEnqueuedBlock = -1
+                    lastEnqueuedLiveTiming = null
+                }
                 PlaybackPacket.ChapterEnd -> Unit
             }
         }
@@ -852,12 +903,18 @@ internal class PcmConsumerEngine(
                     }
                     is PlaybackPacket.BlockEnd -> {
                         blockSpeechFrames[packet.blockIndex] = packet.speechFrames
-                        if (recovering) {
-                            prebuffer.add(packet)
-                        } else {
-                            lastEnqueuedBlock = -1
-                            if (!playbackStarted && !flushPrebuffer()) break
-                        }
+                        if (!consumeBufferedBlockEnd(
+                                packet = packet,
+                                recovering = recovering,
+                                playbackStarted = playbackStarted,
+                                prebuffer = prebuffer,
+                                flushPrebuffer = { flushPrebuffer() },
+                                resetLastEnqueuedBlock = {
+                                    lastEnqueuedBlock = -1
+                                    lastEnqueuedLiveTiming = null
+                                },
+                            )
+                        ) break
                     }
                     is PlaybackPacket.ChapterEnd -> {
                         if (!playbackStarted && !flushPrebuffer()) break

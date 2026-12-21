@@ -572,7 +572,7 @@ class LocalAudiobookUnitTests {
         }
     }
 
-    private class FakePlayerBackend(
+    private open class FakePlayerBackend(
         val trackIndex: Int,
         override val durationMs: Long,
     ) : AudiobookPlayerBackend {
@@ -1322,6 +1322,205 @@ class LocalAudiobookUnitTests {
         }
     }
 
+    @Test
+    fun r721_trackTransitionPreparationFailureReleasesServiceAndPreservesRetryTarget() {
+        val manifest = buildThreeTrackManifest(10_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        var failTrack1 = true
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                if (failTrack1 && track.index == 1) {
+                    throw java.io.IOException("corrupt track 1")
+                }
+                return FakePlayerBackend(track.index, track.durationMs).also { created.add(it) }
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val errors = mutableListOf<String>()
+        val persistence = FakeStatePersistence()
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r721-prep",
+            bookFile = File("/tmp/fake.audiobook"),
+            initialManifest = manifest,
+            statePersistence = persistence,
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        ).apply {
+            listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {}
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) { errors.add(message) }
+            }
+        }
+
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        assertEquals(1, created.size)
+        assertTrue(created[0].isPlaying)
+
+        // Tick at 9,500ms on track 0, then complete track 0 into corrupt track 1.
+        created[0].currentPositionMs = 9_500L
+        scheduler.fireOneTick()
+        scheduler.drainPosted()
+        created[0].fireCompletion()
+        scheduler.drainPosted()
+
+        assertFalse("Controller must be stopped after sync prepare failure", ctrl.isPlaying)
+        assertFalse(ctrl.isPaused)
+        assertTrue("No ticks may remain scheduled after failure", scheduler.delayed.isEmpty())
+        assertTrue("Previous track backend must be released", created[0].released)
+        assertTrue("Service ownership must be released", service.boundController == null)
+        assertEquals(1, service.stopServiceCount)
+        assertEquals(1, errors.size)
+        assertEquals("Retry target must be track 1, not track 0 tail", 1, ctrl.snapshot().trackIndex)
+        assertEquals(1, ctrl.snapshot().chapterIndex)
+        assertEquals(10_000L, ctrl.snapshot().globalPositionMs)
+        assertEquals(0L, ctrl.snapshot().trackLocalMs)
+
+        // Repair track 1 and retry: must prepare track 1 at 0ms with fresh focus.
+        failTrack1 = false
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        assertEquals(2, created.size)
+        assertEquals(1, created[1].trackIndex)
+        assertEquals(0L, created[1].lastSeekMs)
+        assertTrue(created[1].isPlaying)
+        assertEquals(2, service.startedSessions.size)
+        assertTrue(service.boundController === ctrl)
+
+        // Also confirm selecting track 2 directly plays track 2 without replaying track 0 tail.
+        ctrl.seekToChapter(2, autoPlay = true)
+        scheduler.drainPosted()
+        assertEquals(3, created.size)
+        assertEquals(2, created[2].trackIndex)
+        assertEquals(0L, created[2].lastSeekMs)
+        assertTrue(created[2].isPlaying)
+    }
+
+    @Test
+    fun r721_focusGrantedStartFailureReleasesServiceAndAllowsCleanRetry() {
+        val manifest = buildThreeTrackManifest(10_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        var failFirstStart = true
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val shouldFail = failFirstStart
+                return object : FakePlayerBackend(track.index, track.durationMs) {
+                    override fun start() {
+                        if (shouldFail) throw IllegalStateException("start rejected")
+                        super.start()
+                    }
+                }.also { created.add(it) }
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val errors = mutableListOf<String>()
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r721-start",
+            bookFile = File("/tmp/fake.audiobook"),
+            initialManifest = manifest,
+            statePersistence = FakeStatePersistence(),
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        ).apply {
+            listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {}
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) { errors.add(message) }
+            }
+        }
+
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+
+        assertFalse("Controller must be stopped after focus-granted start failure", ctrl.isPlaying)
+        assertFalse(ctrl.isPaused)
+        assertTrue("No ticks may remain scheduled after start failure", scheduler.delayed.isEmpty())
+        assertTrue("Failed backend must be released", created[0].released)
+        assertTrue("Service ownership must be released", service.boundController == null)
+        assertEquals(1, service.stopServiceCount)
+        assertEquals(1, errors.size)
+
+        // Retry with working backend requests fresh focus and plays cleanly.
+        failFirstStart = false
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        assertEquals(2, created.size)
+        assertTrue(created[1].isPlaying)
+        assertEquals(2, service.startedSessions.size)
+        assertTrue(service.boundController === ctrl)
+    }
+
+    @Test
+    fun r721_staleStartFailureCannotStopNewerActiveSession() {
+        val manifest = buildThreeTrackManifest(10_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend =
+                FakePlayerBackend(track.index, track.durationMs).also { created.add(it) }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val errors = mutableListOf<String>()
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r721-stale",
+            bookFile = File("/tmp/fake.audiobook"),
+            initialManifest = manifest,
+            statePersistence = FakeStatePersistence(),
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        ).apply {
+            listener = object : LocalAudiobookPlaybackController.Listener {
+                override fun onStateChanged(snapshot: LocalAudiobookPlaybackController.Snapshot) {}
+                override fun onWarning(message: String) {}
+                override fun onError(message: String) { errors.add(message) }
+            }
+        }
+
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        val staleGen = service.startedSessions.last()
+        val stalePlayer = created[0]
+
+        // Advance cleanly to track 1.
+        created[0].fireCompletion()
+        scheduler.drainPosted()
+        assertEquals(2, created.size)
+        assertTrue(created[1].isPlaying)
+        val activeRefreshes = service.refreshCount
+
+        // Deliver a stale failure from the earlier attempt: active track 1 must keep playing.
+        val handled = ctrl.handleSyncStartFailure(
+            expectedSeq = 0L,
+            expectedGeneration = staleGen,
+            failedPlayer = stalePlayer,
+            message = "stale failure",
+        )
+        assertFalse(handled)
+        assertTrue(ctrl.isPlaying)
+        assertFalse(ctrl.isPaused)
+        assertTrue(created[1].isPlaying)
+        assertFalse(created[1].released)
+        assertTrue(service.boundController === ctrl)
+        assertEquals(0, service.stopServiceCount)
+        assertTrue(errors.isEmpty())
+        assertEquals(activeRefreshes, service.refreshCount)
+    }
+
     private fun buildSyntheticMp3Frames(durationSec: Int): ByteArray {
         // MPEG1 Layer III 128kbps 44.1kHz -> 16,000 bytes/sec
         val totalBytes = (durationSec * 16_000).coerceAtLeast(417)
@@ -1401,5 +1600,202 @@ class LocalAudiobookUnitTests {
         }
         target.writeBytes(id3Hdr + frames + mpegAudio)
         return target
+    }
+
+    @Test
+    fun serverDiedReleasesDeadPlayerAndRecreatesOnPlayAfterFocusGrant() {
+        val manifest = buildThreeTrackManifest(20_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val p = FakePlayerBackend(track.index, track.durationMs)
+                created.add(p)
+                return p
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r677",
+            bookFile = File("/tmp/book-r677.epub"),
+            initialManifest = manifest,
+            statePersistence = FakeStatePersistence(),
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        )
+        ctrl.startOrResume()
+        assertEquals(1, created.size)
+        val dead = created[0]
+        assertTrue(dead.isPlaying)
+        // Advance checkpoint and inject MEDIA_ERROR_SERVER_DIED (100)
+        dead.currentPositionMs = 12_000L
+        scheduler.fireOneTick()
+        scheduler.drainPosted()
+        dead.fireError(what = 100, extra = 0)
+        scheduler.drainPosted()
+        assertTrue("dead player must be released", dead.released)
+        assertEquals("must not auto-recreate before Play", 1, created.size)
+        assertFalse((!ctrl.isPaused && ctrl.isPlaying))
+        assertTrue(ctrl.isPaused)
+
+        // Denied focus on retry must not start playback
+        service.autoGrantFocus = false
+        assertTrue(ctrl.resumeIfPaused())
+        scheduler.drainPosted()
+        assertEquals(2, created.size)
+        assertFalse("must not start without focus", created[1].isPlaying)
+
+        // Grant focus on retry -> creates replacement and resumes
+        service.autoGrantFocus = true
+        ctrl.pauseIfPlaying(immediate = true)
+        assertTrue(ctrl.resumeIfPaused())
+        scheduler.drainPosted()
+        val live = created.last()
+        assertTrue("replacement must be playing after focus grant", live.isPlaying)
+        // Late error from dead player must not stop replacement
+        dead.fireError(what = 100, extra = 0)
+        scheduler.drainPosted()
+        assertTrue("late error from dead player must not stop replacement", live.isPlaying)
+        ctrl.stop()
+    }
+
+    @Test
+    fun directionalTransportSkipsMissingTracksWithoutRewinding_R676() {
+        val tracks = listOf(
+            AudiobookTrack(0, "t1.mp3", "t1.mp3", "audio/mpeg", 60_000L, missing = false),
+            AudiobookTrack(1, "t2.mp3", "t2.mp3", "audio/mpeg", 60_000L, missing = true),
+            AudiobookTrack(2, "t3.mp3", "t3.mp3", "audio/mpeg", 60_000L, missing = false),
+        )
+        val chapters = listOf(
+            AudiobookChapter(0, "Ch 1", 0, 0L, 60_000L, 0L, 60_000L, AudiobookChapterSource.TRACK_FALLBACK, missingTrack = false),
+            AudiobookChapter(1, "Ch 2", 1, 0L, 60_000L, 60_000L, 120_000L, AudiobookChapterSource.TRACK_FALLBACK, missingTrack = true),
+            AudiobookChapter(2, "Ch 3", 2, 0L, 60_000L, 120_000L, 180_000L, AudiobookChapterSource.TRACK_FALLBACK, missingTrack = false),
+        )
+        val manifest = AudiobookManifest(
+            title = "Gaps",
+            author = "Author",
+            totalDurationMs = 180_000L,
+            hasEmbeddedChapters = true,
+            tracks = tracks,
+            chapters = chapters,
+        )
+        // Previous from track 3 at 0 reaches track 1
+        val prev = AudiobookTimeline.resolveDirectionalChapterTarget(manifest, 2, -1)
+        assertNotNull(prev)
+        assertEquals(0, prev!!.trackIndex)
+        assertEquals(0, prev.chapterIndex)
+        assertTrue(prev.skippedMissingTrack)
+
+        // -15s from track 3 +5s reaches track 1 +50s
+        val rew = AudiobookTimeline.resolveRelativeSeekTarget(manifest, 2, 5_000L, -15_000L)
+        assertNotNull(rew)
+        assertEquals(0, rew!!.trackIndex)
+        assertEquals(50_000L, rew.trackLocalMs)
+        assertTrue(rew.skippedMissingTrack)
+
+        // Missing last track: Next and +30s from track 2 at +50s never rewind
+        val missingEndTracks = listOf(
+            AudiobookTrack(0, "t1.mp3", "t1.mp3", "audio/mpeg", 60_000L, missing = false),
+            AudiobookTrack(1, "t2.mp3", "t2.mp3", "audio/mpeg", 60_000L, missing = false),
+            AudiobookTrack(2, "t3.mp3", "t3.mp3", "audio/mpeg", 60_000L, missing = true),
+        )
+        val missingEndChapters = listOf(
+            AudiobookChapter(0, "Ch 1", 0, 0L, 60_000L, 0L, 60_000L, AudiobookChapterSource.TRACK_FALLBACK, missingTrack = false),
+            AudiobookChapter(1, "Ch 2", 1, 0L, 60_000L, 60_000L, 120_000L, AudiobookChapterSource.TRACK_FALLBACK, missingTrack = false),
+            AudiobookChapter(2, "Ch 3", 2, 0L, 60_000L, 120_000L, 180_000L, AudiobookChapterSource.TRACK_FALLBACK, missingTrack = true),
+        )
+        val endManifest = manifest.copy(tracks = missingEndTracks, chapters = missingEndChapters)
+        assertEquals(null, AudiobookTimeline.resolveDirectionalChapterTarget(endManifest, 1, +1))
+        val fwd = AudiobookTimeline.resolveRelativeSeekTarget(endManifest, 1, 50_000L, +30_000L)
+        assertNotNull(fwd)
+        assertEquals(1, fwd!!.trackIndex)
+        assertEquals(60_000L, fwd.trackLocalMs)
+    }
+
+    @Test
+    fun finishedAudiobookRestartsFromFirstPlayableTrackOnPlay_R720() {
+        val manifest = buildThreeTrackManifest(10_000L)
+        val created = mutableListOf<FakePlayerBackend>()
+        val factory = object : AudiobookPlayerFactory {
+            override fun createPrepared(bookFile: File, track: AudiobookTrack): AudiobookPlayerBackend {
+                val p = FakePlayerBackend(track.index, track.durationMs)
+                created.add(p)
+                return p
+            }
+        }
+        val scheduler = FakeScheduler()
+        val service = FakeServiceBridge().apply { autoGrantFocus = true }
+        val persistence = FakeStatePersistence()
+        val recorder = FakeProgressRecorder()
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r720",
+            bookFile = File("/tmp/book-r720.epub"),
+            initialManifest = manifest,
+            statePersistence = persistence,
+            progressRecorder = recorder,
+            playerFactory = factory,
+            scheduler = scheduler,
+            serviceBridge = service,
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        )
+        ctrl.startOrResume()
+        // Complete all 3 tracks
+        created.last().fireCompletion(); scheduler.drainPosted()
+        created.last().fireCompletion(); scheduler.drainPosted()
+        created.last().fireCompletion(); scheduler.drainPosted()
+        assertTrue("finished state must be persisted as completed", persistence.load("book-r720")!!.completed)
+        assertEquals(30_000L, ctrl.snapshot().globalPositionMs)
+
+        // Immediate Play restarts at track 0 offset 0
+        ctrl.startOrResume()
+        scheduler.drainPosted()
+        assertEquals(0, ctrl.snapshot().trackIndex)
+        assertEquals(0L, ctrl.snapshot().trackLocalMs)
+        assertTrue(ctrl.isPlaying && !ctrl.isPaused)
+        ctrl.stop()
+    }
+
+    @Test
+    fun w3cChapterIndexAtPositionHonorsCrossFileOffset_R769() {
+        val chapters = listOf(
+            AudiobookChapter(0, "One", 0, 0L, 60_000L, 0L, 60_000L, AudiobookChapterSource.W3C_TOC),
+            AudiobookChapter(1, "Two", 1, 30_000L, 60_000L, 90_000L, 120_000L, AudiobookChapterSource.W3C_TOC),
+        )
+        assertEquals(0, AudiobookTimeline.chapterIndexAtPosition(chapters, 1, 0L, 60_000L))
+        assertEquals(0, AudiobookTimeline.chapterIndexAtPosition(chapters, 1, 29_999L, 89_999L))
+        assertEquals(1, AudiobookTimeline.chapterIndexAtPosition(chapters, 1, 30_000L, 90_000L))
+    }
+
+    @Test
+    fun applyProbedManifestBumpsManifestRevision_R770() {
+        val zeroTracks = (0..2).map { AudiobookTrack(it, "t$it.mp3", "t$it.mp3", "audio/mpeg", 0L) }
+        val zeroChapters = (0..2).map { AudiobookChapter(it, "Ch ${it + 1}", it, 0L, 0L, 0L, 0L, AudiobookChapterSource.TRACK_FALLBACK) }
+        val manifest = AudiobookManifest(title = "Probe", author = "Auth", totalDurationMs = 0L, hasEmbeddedChapters = false, tracks = zeroTracks, chapters = zeroChapters)
+        val ctrl = LocalAudiobookPlaybackController(
+            bookId = "book-r770",
+            bookFile = File("/tmp/book-r770.epub"),
+            initialManifest = manifest,
+            statePersistence = FakeStatePersistence(),
+            progressRecorder = FakeProgressRecorder(),
+            playerFactory = object : AudiobookPlayerFactory {
+                override fun createPrepared(bookFile: File, track: AudiobookTrack) = FakePlayerBackend(track.index, track.durationMs)
+            },
+            scheduler = FakeScheduler(),
+            serviceBridge = FakeServiceBridge(),
+            elapsedRealtimeMs = { 1_000L },
+            wallClockMs = { 1_000L },
+        )
+        val rev0 = ctrl.snapshot().manifestRevision
+        val probedTracks = (0..2).map { AudiobookTrack(it, "t$it.mp3", "t$it.mp3", "audio/mpeg", 60_000L) }
+        ctrl.applyProbedManifest(manifest.copy(tracks = probedTracks, totalDurationMs = 180_000L))
+        assertTrue(ctrl.snapshot().manifestRevision > rev0)
+        assertEquals(0L, ctrl.manifest.chapters[0].globalStartMs)
+        assertEquals(60_000L, ctrl.manifest.chapters[1].globalStartMs)
+        assertEquals(120_000L, ctrl.manifest.chapters[2].globalStartMs)
     }
 }

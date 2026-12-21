@@ -93,8 +93,11 @@ object AnnotationSelection {
         fun isNotEmpty(): Boolean = end > start
     }
 
+    private fun isCombiningMark(c: Char): Boolean =
+        Character.getType(c).toByte() == Character.NON_SPACING_MARK
+
     private fun isWordChar(c: Char): Boolean =
-        c.isLetterOrDigit() || c == '\'' || c == '’' || c == 'ʼ' || c == '-'
+        c.isLetterOrDigit() || isCombiningMark(c) || c == '\'' || c == '’' || c == 'ʼ' || c == '-'
 
     /**
      * Clamps [rawStart, rawEnd) to safe UTF-16 boundaries and trims outer whitespace.
@@ -135,7 +138,7 @@ object AnnotationSelection {
         while (e < text.length && isWordChar(text[e])) e++
         // Trim stray leading/trailing hyphens or apostrophes
         while (s < e && !text[s].isLetterOrDigit()) s++
-        while (e > s && !text[e - 1].isLetterOrDigit()) e--
+        while (e > s && !text[e - 1].isLetterOrDigit() && !isCombiningMark(text[e - 1])) e--
         return normalizeUserRange(text, s, e)
     }
 
@@ -427,6 +430,35 @@ class ChapterAnnotationState {
         committedBookId = null
         committedSpineIndex = -1
         resolvedByBlock = emptyMap()
+    }
+}
+
+/**
+ * R718: Recovers the full selection quote from a validated [PublicationLocator] when a synced
+ * preview quote was truncated at the 512 UTF-16 wire boundary (including surrogate-pair splits).
+ */
+object AnnotationQuoteRecovery {
+    fun recoverFullQuote(
+        quote: String,
+        startOffset: Int,
+        endOffset: Int,
+        locatorJson: String?,
+    ): String {
+        if (startOffset < 0 || endOffset <= startOffset || locatorJson.isNullOrBlank()) return quote
+        val expectedLen = endOffset - startOffset
+        if (quote.length >= expectedLen) return quote
+        val loc = PublicationLocator.fromJson(locatorJson) ?: return quote
+        val locQuote = loc.quote ?: return quote
+        if (locQuote.length != expectedLen) return quote
+        if (loc.startOffset != null && loc.startOffset != startOffset) return quote
+        if (loc.endOffset != null && loc.endOffset != endOffset) return quote
+        if (quote.isEmpty()) return quote
+        if (locQuote.startsWith(quote)) return locQuote
+        if (quote.length >= 2 && Character.isHighSurrogate(locQuote[quote.length - 1])) {
+            val trimmed = quote.dropLast(1)
+            if (trimmed.isNotEmpty() && locQuote.startsWith(trimmed)) return locQuote
+        }
+        return quote
     }
 }
 

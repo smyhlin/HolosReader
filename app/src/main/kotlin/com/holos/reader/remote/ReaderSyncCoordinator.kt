@@ -98,6 +98,7 @@ interface SyncBookStore {
     fun finishLogRebuild(logScope: String) = Unit
     fun listParkedOutbox(logScope: String): List<SyncOutboxEvent> = emptyList()
     fun parkOutbox(eventId: String) = Unit
+    fun isolateOversizedOutbox(eventId: String) = parkOutbox(eventId)
     fun hasParkedOutboxFor(type: SyncEntityType, syncId: String, logScope: String): Boolean = false
 
     fun outboxForEntity(event: SyncOutboxEvent): List<SyncOutboxEvent> =
@@ -250,6 +251,7 @@ interface SyncBookStore {
     )
     fun deleteSyncedAnnotation(syncId: String)
     fun setAnnotationOversizedBytes(scope: String, syncId: String, payloadBytes: Int?) = Unit
+    fun setBookmarkOversizedBytes(scope: String, syncId: String, payloadBytes: Int?) = Unit
     fun getAnnotationBySyncId(syncId: String, scope: String): BookAnnotation? = null
     fun findBookIdForScopedEntity(entityType: SyncEntityType, syncId: String, scope: String): String? = null
     fun getBoundEntityId(type: SyncEntityType, localId: Long, scope: String): String? = null
@@ -405,6 +407,8 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
         SyncLocalStore.listParkedOutbox(bookDb.readableDatabase, logScope)
     override fun parkOutbox(eventId: String) =
         SyncLocalStore.parkOutbox(bookDb.writableDatabase, eventId)
+    override fun isolateOversizedOutbox(eventId: String) =
+        SyncLocalStore.isolateOversizedOutbox(bookDb.writableDatabase, eventId)
     override fun hasParkedOutboxFor(type: SyncEntityType, syncId: String, logScope: String): Boolean =
         SyncLocalStore.hasParkedOutboxFor(bookDb.readableDatabase, type, syncId, logScope)
 
@@ -605,6 +609,8 @@ class SqliteSyncBookStore(private val bookDb: BookDatabase) : SyncBookStore {
     }
     override fun setAnnotationOversizedBytes(scope: String, syncId: String, payloadBytes: Int?) =
         SyncLocalStore.setAnnotationOversizedBytes(bookDb.writableDatabase, scope, syncId, payloadBytes)
+    override fun setBookmarkOversizedBytes(scope: String, syncId: String, payloadBytes: Int?) =
+        SyncLocalStore.setBookmarkOversizedBytes(bookDb.writableDatabase, scope, syncId, payloadBytes)
     override fun getAnnotationBySyncId(syncId: String, scope: String): BookAnnotation? =
         SyncLocalStore.getAnnotationBySyncId(bookDb.readableDatabase, syncId, scope)
 
@@ -710,26 +716,41 @@ class ReaderSyncCoordinator(
         clientUpdatedAtMs: Long = System.currentTimeMillis(),
         eventId: String = "ev-" + UUID.randomUUID().toString(),
         destinationScope: String? = null,
-    ): SyncOutboxEvent = store.inTransaction {
+    ): SyncOutboxEvent {
         val scope = destinationScope?.takeIf { it.isNotBlank() } ?: queueScope()
-        val syncId = store.ensureScopedEntityId(SyncEntityType.BOOKMARK, bookmarkId, scope)
-            ?: throw IllegalStateException("Bookmark is not bound to this reading-sync destination")
-        val baseRev = store.getEntityRevision(SyncEntityType.BOOKMARK, book.bookId, syncId, scope)
-        val payload = SyncWireCodec.encodeBookmarkPayload(chapterIndex, blockIndex, excerpt, locator?.toJson())
-        val ev = SyncOutboxEvent(
-            eventId = eventId,
-            entityType = SyncEntityType.BOOKMARK,
-            syncId = syncId,
-            bookId = book.bookId,
-            bookSha256 = book.contentSha256,
-            editionGroupId = book.editionGroupId,
-            baseRevision = baseRev,
-            op = SyncOp.UPSERT,
-            payloadJson = payload,
-            clientUpdatedAtMs = clientUpdatedAtMs,
-            destinationScope = scope,
-        )
-        queueEvent(ev)
+        val payload = SyncWireCodec.encodeBookmarkPayloadForWire(chapterIndex, blockIndex, excerpt, locator)
+        val payloadBytes = payload.toByteArray(Charsets.UTF_8).size
+        val oversized = payloadBytes > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES
+        val ev = store.inTransaction {
+            val syncId = store.ensureScopedEntityId(SyncEntityType.BOOKMARK, bookmarkId, scope)
+                ?: throw IllegalStateException("Bookmark is not bound to this reading-sync destination")
+            val baseRev = store.getEntityRevision(SyncEntityType.BOOKMARK, book.bookId, syncId, scope)
+            val ev = SyncOutboxEvent(
+                eventId = eventId,
+                entityType = SyncEntityType.BOOKMARK,
+                syncId = syncId,
+                bookId = book.bookId,
+                bookSha256 = book.contentSha256,
+                editionGroupId = book.editionGroupId,
+                baseRevision = baseRev,
+                op = SyncOp.UPSERT,
+                payloadJson = payload,
+                clientUpdatedAtMs = clientUpdatedAtMs,
+                destinationScope = scope,
+            )
+            store.setBookmarkOversizedBytes(scope, syncId, payloadBytes.takeIf { oversized })
+            if (oversized) {
+                // Retain any submitted attempt byte-for-byte; do not publish a truncated bookmark.
+                val blocker = store.blockingConflictId(ev.entityType, syncId, scope)
+                if (blocker != null) store.updateConflictLocalIntent(blocker, localEnvelope(ev))
+                store.removeUnsubmittedOutboxFor(ev.entityType, syncId, scope)
+                ev
+            } else {
+                queueEvent(ev)
+            }
+        }
+        if (oversized) throw SyncPayloadTooLargeException(payloadBytes)
+        return ev
     }
 
     fun queueBookmarkDelete(
@@ -754,7 +775,10 @@ class ReaderSyncCoordinator(
             clientUpdatedAtMs = clientUpdatedAtMs,
             destinationScope = scope,
         )
-        return queueEvent(ev)
+        return store.inTransaction {
+            store.setBookmarkOversizedBytes(scope, syncId, null)
+            queueEvent(ev)
+        }
     }
 
     fun queueAnnotationUpsert(
@@ -1411,32 +1435,77 @@ class ReaderSyncCoordinator(
 
     private fun preparePushBatch(binding: SyncTransportBinding): Pair<List<SyncOutboxEvent>, String>? = binding.withApprovedWrite {
         val scope = binding.scope
-        val candidates = store.listOutbox(64, scope)
-        if (candidates.isEmpty()) return@withApprovedWrite null
+        val seenOversizedIds = HashSet<String>()
+        while (true) {
+            val candidates = store.listOutbox(64, scope)
+            if (candidates.isEmpty()) return@withApprovedWrite null
 
-        val batch = ArrayList<SyncOutboxEvent>(candidates.size)
-        val seen = HashSet<Pair<SyncEntityType, String>>()
-        val prefix = SyncWireCodec.pushBatchPrefix(deviceId, deviceLabel)
-        val body = StringBuilder(prefix)
-        var bytes = prefix.toByteArray(Charsets.UTF_8).size + 2 // closing ]}
-        for (event in candidates) {
-            if (store.blockingConflictId(event.entityType, event.syncId, scope) != null) continue
-            if (!seen.add(event.entityType to event.syncId)) continue
-            val wire = SyncWireCodec.encodePushEvent(event)
-            val eventBytes = wire.toByteArray(Charsets.UTF_8).size + if (batch.isEmpty()) 0 else 1
-            if (bytes + eventBytes > 262_144) {
-                if (batch.isEmpty()) throw IOException("A queued reading-sync edit exceeds the request size limit")
-                break
+            val batch = ArrayList<SyncOutboxEvent>(candidates.size)
+            val seen = HashSet<Pair<SyncEntityType, String>>()
+            val prefix = SyncWireCodec.pushBatchPrefix(deviceId, deviceLabel)
+            val body = StringBuilder(prefix)
+            var bytes = prefix.toByteArray(Charsets.UTF_8).size + 2 // closing ]}
+            var isolatedAny = false
+            for (event in candidates) {
+                if (event.eventId in seenOversizedIds) continue
+                if (store.blockingConflictId(event.entityType, event.syncId, scope) != null) continue
+                // R824: Isolate persisted outbox rows with control characters in editionGroupId
+                // and re-queue the intent under a sanitized printable ID with a fresh eventId.
+                if (SyncWireCodec.hasControlChars(event.editionGroupId)) {
+                    val sanitizedEdition = SyncWireCodec.sanitizePersistedEditionGroupId(event.editionGroupId)
+                    val sanitizedSyncId = if (event.entityType == SyncEntityType.POSITION &&
+                        event.syncId == SyncWireCodec.positionSyncId(event.editionGroupId)
+                    ) {
+                        SyncWireCodec.positionSyncId(sanitizedEdition)
+                    } else {
+                        event.syncId
+                    }
+                    if (event.submitted) store.isolateOversizedOutbox(event.eventId)
+                    else store.removeOutbox(event.eventId)
+                    store.enqueueOutbox(
+                        event.copy(
+                            eventId = UUID.randomUUID().toString(),
+                            syncId = sanitizedSyncId,
+                            editionGroupId = sanitizedEdition,
+                            submitted = false,
+                        ),
+                    )
+                    if (seenOversizedIds.add(event.eventId)) isolatedAny = true
+                    continue
+                }
+                // R691: Isolate oversized per-event payloads (including legacy submitted rows)
+                // without altering bytes under an existing eventId or blocking later valid edits.
+                val payloadBytes = event.payloadJson.toByteArray(Charsets.UTF_8).size
+                if (payloadBytes > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES) {
+                    when (event.entityType) {
+                        SyncEntityType.BOOKMARK -> store.setBookmarkOversizedBytes(scope, event.syncId, payloadBytes)
+                        SyncEntityType.ANNOTATION -> store.setAnnotationOversizedBytes(scope, event.syncId, payloadBytes)
+                        SyncEntityType.POSITION -> Unit
+                    }
+                    store.isolateOversizedOutbox(event.eventId)
+                    if (seenOversizedIds.add(event.eventId)) isolatedAny = true
+                    continue
+                }
+                if (!seen.add(event.entityType to event.syncId)) continue
+                val wire = SyncWireCodec.encodePushEvent(event)
+                val eventBytes = wire.toByteArray(Charsets.UTF_8).size + if (batch.isEmpty()) 0 else 1
+                if (bytes + eventBytes > 262_144) {
+                    if (batch.isEmpty()) throw IOException("A queued reading-sync edit exceeds the request size limit")
+                    break
+                }
+                if (batch.isNotEmpty()) body.append(',')
+                body.append(wire)
+                bytes += eventBytes
+                batch.add(event)
+                // Mark selected events submitted before releasing the transaction. A concurrent
+                // local delete must either replace an unsent edit or follow this immutable attempt.
+                if (!event.submitted) store.markOutboxSubmitted(event.eventId, event.baseRevision)
             }
-            if (batch.isNotEmpty()) body.append(',')
-            body.append(wire)
-            bytes += eventBytes
-            batch.add(event)
-            // Mark selected events submitted before releasing the transaction. A concurrent
-            // local delete must either replace an unsent edit or follow this immutable attempt.
-            if (!event.submitted) store.markOutboxSubmitted(event.eventId, event.baseRevision)
+            if (batch.isNotEmpty()) return@withApprovedWrite batch to body.append("]}").toString()
+            if (!isolatedAny) return@withApprovedWrite null
         }
-        if (batch.isEmpty()) null else batch to body.append("]}").toString()
+        @Suppress("UNREACHABLE_CODE")
+        null
     }
 
     private fun rehydrateRemovedBooks(
@@ -1681,6 +1750,22 @@ class ReaderSyncCoordinator(
         return resolutionPlan(conflict, binding)?.choices.orEmpty()
     }
 
+    /** R836: Resolves the verified local destination for a reading-position conflict. */
+    internal fun positionConflictDisplayInfo(conflict: SyncConflictRecord): SyncPositionConflictDisplayInfo? {
+        if (conflict.entityType != SyncEntityType.POSITION) return null
+        val binding = activeBinding() ?: return null
+        val plan = resolutionPlan(conflict, binding) ?: return null
+        val pos = plan.remotePosition ?: return null
+        val remoteSha = plan.remote?.bookSha?.takeIf { it.isNotBlank() }
+        val localSha = plan.bookSha?.takeIf { it.isNotBlank() }
+        val isDifferentEdition = remoteSha != null && localSha != null && !remoteSha.equals(localSha, ignoreCase = true)
+        return SyncPositionConflictDisplayInfo(
+            resolvedSpineIndex = pos.spineIndex,
+            resolvedBlockIndex = pos.blockIndex,
+            isDifferentEdition = isDifferentEdition,
+        )
+    }
+
     fun resolveConflict(
         conflict: SyncConflictRecord,
         resolution: SyncConflictResolution,
@@ -1709,6 +1794,7 @@ class ReaderSyncCoordinator(
                         )
                     }
                     if (type == SyncEntityType.ANNOTATION) store.setAnnotationOversizedBytes(scope, conflict.syncId, null)
+                    if (type == SyncEntityType.BOOKMARK) store.setBookmarkOversizedBytes(scope, conflict.syncId, null)
                 }
                 if (resolution != SyncConflictResolution.KEEP_REMOTE) {
                     val syncId = if (keepBoth) "ann-" + UUID.randomUUID().toString() else conflict.syncId
@@ -1717,10 +1803,11 @@ class ReaderSyncCoordinator(
                         applyEntityPayload(type, conflict.bookId, plan.bookSha, plan.bookSha, syncId, scope, plan.localOp, plan.localPayload, base, nowMs)
                     }
                     val payloadJson = if (plan.localOp == SyncOp.DELETE) "{}" else SyncWireCodec.encodeAny(plan.localPayload)
-                    val oversized = if (type == SyncEntityType.ANNOTATION && plan.localOp == SyncOp.UPSERT) {
+                    val oversized = if ((type == SyncEntityType.ANNOTATION || type == SyncEntityType.BOOKMARK) && plan.localOp == SyncOp.UPSERT) {
                         payloadJson.toByteArray(Charsets.UTF_8).size.takeIf { it > SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES }
                     } else null
                     if (type == SyncEntityType.ANNOTATION) store.setAnnotationOversizedBytes(scope, syncId, oversized)
+                    if (type == SyncEntityType.BOOKMARK) store.setBookmarkOversizedBytes(scope, syncId, oversized)
                     if (oversized == null) {
                         store.enqueueOutbox(
                             SyncOutboxEvent(
@@ -2061,6 +2148,18 @@ class ReaderSyncCoordinator(
                 return RemoteOutcome.CONFLICT
             }
             applyPosition(book.bookId, ev.syncId, scope, resolved, ev.revision, ev.clientUpdatedAtMs)
+            // R837: Retire strictly older non-blocking POSITION conflicts superseded by this applied revision.
+            for (c in store.listUnresolvedConflicts()) {
+                if (c.entityType == SyncEntityType.POSITION &&
+                    !c.blocksPush &&
+                    c.bookId == book.bookId &&
+                    c.syncId == ev.syncId &&
+                    c.destinationScope == scope &&
+                    c.serverRevision < ev.revision
+                ) {
+                    store.markConflictResolved(c.id)
+                }
+            }
         } else {
             applyEntityPayload(
                 ev.entityType, book.bookId, book.contentSha256, ev.bookSha256, ev.syncId, scope, ev.op, payload, ev.revision, ev.clientUpdatedAtMs,
@@ -2215,6 +2314,8 @@ class ReaderSyncCoordinator(
             revision = revision,
             createdAtMs = createdAtMs,
         )
+        ReaderSyncController.notifyAnnotationsChanged(setOf(bookId))
+        store.setBookmarkOversizedBytes(scope, syncId, null)
     }
 
     private fun applyAnnotationPayload(

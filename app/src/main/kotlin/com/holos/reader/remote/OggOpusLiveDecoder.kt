@@ -10,6 +10,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -381,6 +382,38 @@ internal object OggOpusLiveDecoder {
         }
     }
 
+    internal interface WavHeaderWriter : AutoCloseable {
+        fun seek(position: Long)
+        fun write(bytes: ByteArray)
+        fun sync()
+    }
+
+    private class RandomAccessWavHeaderWriter(file: File) : WavHeaderWriter {
+        private val raf = RandomAccessFile(file, "rw")
+
+        override fun seek(position: Long) {
+            raf.seek(position)
+        }
+
+        override fun write(bytes: ByteArray) {
+            raf.write(bytes)
+        }
+
+        override fun sync() {
+            raf.fd.sync()
+        }
+
+        override fun close() {
+            raf.close()
+        }
+    }
+
+    private inline fun <T> storageIo(operation: () -> T): T = try {
+        operation()
+    } catch (e: IOException) {
+        throw ReaderLocalStorageException(e)
+    }
+
     /**
      * Decodes a downloaded RFC 7845 Ogg Opus file into a standard mono PCM16 RIFF/WAVE file
      * at [targetSampleRate], honoring exact pre-skip and final granulepos end-trimming (#152).
@@ -391,44 +424,118 @@ internal object OggOpusLiveDecoder {
         targetSampleRate: Int,
         cancel: ReaderRequestCancellation,
         createCodec: () -> MediaCodec = ::createDecoder,
+    ): OggOpusDecodeSummary = decodeToWavFileWithSeams(
+        oggFile = oggFile,
+        wavFile = wavFile,
+        targetSampleRate = targetSampleRate,
+        cancel = cancel,
+        createPacketDecoder = { createMediaCodecPacketDecoder(createCodec) },
+    )
+
+    internal fun decodeToWavFileWithSeams(
+        oggFile: File,
+        wavFile: File,
+        targetSampleRate: Int,
+        cancel: ReaderRequestCancellation,
+        createPacketDecoder: () -> OpusPacketDecoder,
+        openOutput: (File) -> OutputStream = { FileOutputStream(it) },
+        openHeaderWriter: (File) -> WavHeaderWriter = ::RandomAccessWavHeaderWriter,
+        maxDataBytes: Long = 256L * 1024 * 1024,
     ): OggOpusDecodeSummary {
         require(targetSampleRate == 24000 || targetSampleRate == 48000) {
             "Unsupported target sample rate: $targetSampleRate"
         }
-        val maxDataBytes = 256L * 1024 * 1024
         var dataBytes = 0L
         val summary: OggOpusDecodeSummary
-        FileOutputStream(wavFile).use { fos ->
-            BufferedOutputStream(fos, 64 * 1024).use { out ->
-                out.write(wavHeader(targetSampleRate, 0))
-                val scratch = ByteArray(16 * 1024)
-                oggFile.inputStream().buffered().use { input ->
-                    summary = decodeStream(input, targetSampleRate, cancel, createCodec) { floats ->
-                        var offset = 0
-                        while (offset < floats.size) {
-                            val count = minOf(floats.size - offset, scratch.size / 2)
-                            var b = 0
-                            for (i in 0 until count) {
-                                val s = (floats[offset + i] * 32768f).roundToInt()
-                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                                scratch[b++] = (s and 0xFF).toByte()
-                                scratch[b++] = ((s shr 8) and 0xFF).toByte()
-                            }
-                            dataBytes += b
-                            if (dataBytes > maxDataBytes) throw IOException("Decoded WAV exceeds chapter size limit")
-                            out.write(scratch, 0, b)
-                            offset += count
+        val fos = storageIo { openOutput(wavFile) }
+        var out: BufferedOutputStream? = null
+        var primary: Throwable? = null
+        try {
+            val buffered = BufferedOutputStream(fos, 64 * 1024)
+            out = buffered
+            storageIo { buffered.write(wavHeader(targetSampleRate, 0)) }
+            val scratch = ByteArray(16 * 1024)
+            oggFile.inputStream().buffered().use { input ->
+                summary = decodeStream(
+                    input = input,
+                    targetSampleRate = targetSampleRate,
+                    cancel = cancel,
+                    createPacketDecoder = createPacketDecoder,
+                ) { floats ->
+                    var offset = 0
+                    while (offset < floats.size) {
+                        val count = minOf(floats.size - offset, scratch.size / 2)
+                        var b = 0
+                        for (i in 0 until count) {
+                            val s = (floats[offset + i] * 32768f).roundToInt()
+                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            scratch[b++] = (s and 0xFF).toByte()
+                            scratch[b++] = ((s shr 8) and 0xFF).toByte()
                         }
+                        dataBytes += b
+                        if (dataBytes > maxDataBytes) throw IOException("Decoded WAV exceeds chapter size limit")
+                        storageIo { buffered.write(scratch, 0, b) }
+                        offset += count
                     }
                 }
-                out.flush()
+            }
+            storageIo { buffered.flush() }
+        } catch (t: Throwable) {
+            primary = t
+            throw t
+        } finally {
+            var closeError: IOException? = null
+            val currentOut = out
+            if (currentOut != null) {
+                try {
+                    currentOut.close()
+                } catch (e: IOException) {
+                    closeError = e
+                }
+            }
+            try {
+                fos.close()
+            } catch (e: IOException) {
+                if (closeError == null) {
+                    closeError = e
+                } else if (closeError !== e) {
+                    closeError.addSuppressed(e)
+                }
+            }
+            if (closeError != null) {
+                if (primary != null) {
+                    primary.addSuppressed(closeError)
+                } else {
+                    throw ReaderLocalStorageException(closeError)
+                }
             }
         }
         if (dataBytes <= 0L) throw IOException("Decoded Ogg Opus WAV is empty")
-        RandomAccessFile(wavFile, "rw").use { raf ->
-            raf.seek(0)
-            raf.write(wavHeader(targetSampleRate, dataBytes.toInt()))
-            raf.fd.sync()
+        val headerWriter = storageIo { openHeaderWriter(wavFile) }
+        var headerPrimary: Throwable? = null
+        try {
+            storageIo {
+                headerWriter.seek(0)
+                headerWriter.write(wavHeader(targetSampleRate, dataBytes.toInt()))
+                headerWriter.sync()
+            }
+        } catch (t: Throwable) {
+            headerPrimary = t
+            throw t
+        } finally {
+            var closeError: IOException? = null
+            try {
+                headerWriter.close()
+            } catch (e: IOException) {
+                closeError = e
+            }
+            if (closeError != null) {
+                if (headerPrimary != null) {
+                    headerPrimary.addSuppressed(closeError)
+                } else {
+                    throw ReaderLocalStorageException(closeError)
+                }
+            }
         }
         return summary
     }

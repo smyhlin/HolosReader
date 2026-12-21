@@ -262,6 +262,7 @@ object EpubMediaOverlayParser {
         )
 
         val seqStack = ArrayList<SeqFrame>(8)
+        val nsStack = ArrayList<Map<String, String>>(8)
         var seqCounter = 0
 
         var inPar = false
@@ -331,10 +332,21 @@ object EpubMediaOverlayParser {
             val tagName = fullTagName.substringAfter(':')
             val attrs = if (sp >= 0) stripped.substring(sp + 1) else ""
 
+            val currentNs = if (!isClose) {
+                val parent = nsStack.lastOrNull().orEmpty()
+                val decls = parseXmlnsDeclarations(attrs)
+                if (decls.isEmpty()) parent else parent + decls
+            } else {
+                nsStack.lastOrNull().orEmpty()
+            }
+            if (!isClose && !selfClose) {
+                nsStack.add(currentNs)
+            }
+
             when (tagName) {
                 "seq", "body" -> {
                     if (!isClose && !selfClose) {
-                        val types = parseEpubTypes(attrs)
+                        val types = parseEpubTypes(attrs, currentNs)
                         val seqId = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
                             ?: "seq_${++seqCounter}"
                         val escType = types.firstOrNull { it in ESCAPABLE_TYPES }
@@ -348,7 +360,7 @@ object EpubMediaOverlayParser {
                         if (inPar) flushPar()
                         inPar = true
                         parId = fastAttr(attrs, "id")?.trim()?.takeIf { it.isNotEmpty() }
-                        parTypes = parseEpubTypes(attrs)
+                        parTypes = parseEpubTypes(attrs, currentNs)
                         if (selfClose) flushPar()
                     } else if (inPar) {
                         flushPar()
@@ -370,6 +382,9 @@ object EpubMediaOverlayParser {
                         }
                     }
                 }
+            }
+            if (isClose && nsStack.isNotEmpty()) {
+                nsStack.removeAt(nsStack.lastIndex)
             }
         }
         if (inPar) flushPar()
@@ -536,16 +551,71 @@ object EpubMediaOverlayParser {
      * Uses the sum of playable clip durations when known, falling back to [MediaOverlayDocument.declaredDurationMs]
      * only when clip durations are unknown (e.g. clips with null `clipEndMs`).
      */
+    /**
+     * R736: Resolves per-clip playable durations using explicit clip ends, optional resolved
+     * audio file durations, and a uniquely determined declared total residual (computed before
+     * filtering skippable notes). Returns null entries when a clip duration remains ambiguous.
+     */
+    fun resolveClipDurationsMs(
+        doc: MediaOverlayDocument,
+        resolvedFileDurationsMs: Map<String, Long> = emptyMap(),
+    ): List<Long?> {
+        val raw = MutableList<Long?>(doc.clips.size) { i ->
+            val clip = doc.clips[i]
+            clip.durationMs ?: clip.audioPath?.let { resolvedFileDurationsMs[it] }?.let { fileDur ->
+                (fileDur - clip.clipBeginMs).coerceAtLeast(0L)
+            }
+        }
+        val unknownIndices = raw.indices.filter { raw[it] == null }
+        val declared = doc.declaredDurationMs
+        if (unknownIndices.size == 1 && declared != null && declared > 0L) {
+            val knownSum = raw.filterNotNull().sum()
+            val residual = (declared - knownSum).coerceAtLeast(0L)
+            if (residual > 0L) {
+                raw[unknownIndices.first()] = residual
+            }
+        }
+        return raw
+    }
+
+    private fun isClipSkipped(
+        index: Int,
+        clip: MediaOverlayClip,
+        skipNotes: Boolean,
+        includedSkippableClipIndices: Set<Int>,
+    ): Boolean = skipNotes && clip.isSkippable && index !in includedSkippableClipIndices
+
+    fun hasUnambiguousTimeline(
+        doc: MediaOverlayDocument,
+        skipNotes: Boolean,
+        resolvedFileDurationsMs: Map<String, Long> = emptyMap(),
+        includedSkippableClipIndices: Set<Int> = emptySet(),
+    ): Boolean {
+        val durations = resolveClipDurationsMs(doc, resolvedFileDurationsMs)
+        var hasPlayable = false
+        for (i in doc.clips.indices) {
+            val clip = doc.clips[i]
+            if (isClipSkipped(i, clip, skipNotes, includedSkippableClipIndices)) continue
+            hasPlayable = true
+            if (durations[i] == null) return false
+        }
+        return hasPlayable
+    }
+
     fun computePlayableDurationMs(
         doc: MediaOverlayDocument,
         skipNotes: Boolean,
+        resolvedFileDurationsMs: Map<String, Long> = emptyMap(),
+        includedSkippableClipIndices: Set<Int> = emptySet(),
     ): Long {
+        val durations = resolveClipDurationsMs(doc, resolvedFileDurationsMs)
         var playableSum = 0L
         var hasPlayableClip = false
-        for (clip in doc.clips) {
-            if (skipNotes && clip.isSkippable) continue
+        for (i in doc.clips.indices) {
+            val clip = doc.clips[i]
+            if (isClipSkipped(i, clip, skipNotes, includedSkippableClipIndices)) continue
             hasPlayableClip = true
-            playableSum += clip.durationMs ?: 0L
+            playableSum += durations[i] ?: 0L
         }
         if (playableSum > 0L) return playableSum
         if (!hasPlayableClip) return 0L
@@ -561,22 +631,26 @@ object EpubMediaOverlayParser {
         clips: List<MediaOverlayClip>,
         chapterPositionMs: Long,
         skipNotes: Boolean,
+        resolvedDurationsMs: List<Long?>? = null,
+        includedSkippableClipIndices: Set<Int> = emptySet(),
     ): Pair<MediaOverlayClip, Long>? {
         val targetMs = chapterPositionMs.coerceAtLeast(0L)
         var cursorMs = 0L
         var lastPlayable: MediaOverlayClip? = null
-        for (clip in clips) {
-            if (skipNotes && clip.isSkippable) continue
+        var lastPlayableDur = 0L
+        for (i in clips.indices) {
+            val clip = clips[i]
+            if (isClipSkipped(i, clip, skipNotes, includedSkippableClipIndices)) continue
+            val dur = resolvedDurationsMs?.getOrNull(i) ?: clip.durationMs ?: 0L
             lastPlayable = clip
-            val dur = clip.durationMs ?: 0L
+            lastPlayableDur = dur
             if (dur > 0L && targetMs < cursorMs + dur) {
                 return clip to (targetMs - cursorMs).coerceIn(0L, dur)
             }
             cursorMs += dur
         }
         return lastPlayable?.let { last ->
-            val endOffset = (last.durationMs ?: 0L).coerceAtLeast(0L)
-            last to endOffset
+            last to lastPlayableDur.coerceAtLeast(0L)
         }
     }
 
@@ -588,21 +662,44 @@ object EpubMediaOverlayParser {
         clipIndex: Int,
         audioPositionMs: Long,
         skipNotes: Boolean,
+        includedSkippableClipIndices: Set<Int> = emptySet(),
     ): Long {
         var acc = 0L
         for (i in 0 until clipIndex.coerceIn(0, clips.size)) {
             val c = clips[i]
-            if (skipNotes && c.isSkippable) continue
+            if (isClipSkipped(i, c, skipNotes, includedSkippableClipIndices)) continue
             acc += c.durationMs ?: 0L
         }
         val active = clips.getOrNull(clipIndex) ?: return acc
+        if (isClipSkipped(clipIndex, active, skipNotes, includedSkippableClipIndices)) return acc
         val within = (audioPositionMs - active.clipBeginMs).coerceAtLeast(0L)
         val clamped = active.durationMs?.let { within.coerceAtMost(it) } ?: within
         return acc + clamped
     }
 
-    private fun parseEpubTypes(attrs: String): Set<String> {
-        val raw = fastAttr(attrs, "epub:type") ?: fastAttr(attrs, "type") ?: return emptySet()
+    private fun parseXmlnsDeclarations(attrs: String): Map<String, String> {
+        val match = Regex("""\bxmlns:([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+        val out = LinkedHashMap<String, String>()
+        for (m in match.findAll(attrs)) {
+            val prefix = m.groupValues[1]
+            val uri = m.groupValues[2].ifEmpty { m.groupValues[3] }.trim()
+            out[prefix] = uri
+        }
+        return out
+    }
+
+    private fun parseEpubTypes(attrs: String, ns: Map<String, String> = emptyMap()): Set<String> {
+        val epubOpsUri = "http://www.idpf.org/2007/ops"
+        val attrMatch = Regex("""(?:^|\s)([A-Za-z_][\w.-]*:)?type\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+        val raw = attrMatch.findAll(attrs).firstOrNull { m ->
+            val prefix = m.groupValues[1].removeSuffix(":")
+            if (prefix.isEmpty()) true
+            else {
+                val bound = ns[prefix]
+                if (bound != null) bound.equals(epubOpsUri, ignoreCase = true)
+                else prefix.equals("epub", ignoreCase = true)
+            }
+        }?.let { it.groupValues[2].ifEmpty { it.groupValues[3] } } ?: return emptySet()
         return raw.trim()
             .split(Regex("""\s+"""))
             .map { it.lowercase() }
@@ -641,7 +738,21 @@ object EpubMediaOverlayParser {
         val entry = zip.getEntry(norm)
             ?: zip.entries().asSequence().firstOrNull { it.name.equals(norm, ignoreCase = true) }
             ?: return null
-        return zip.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
+        val bytes = zip.getInputStream(entry).use { it.readBytes() }
+        return decodeXmlBytes(bytes)
+    }
+
+    internal fun decodeXmlBytes(bytes: ByteArray): String {
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        return String(bytes, Charsets.UTF_8)
     }
 
     private fun findTagEnd(xml: String, from: Int): Int {

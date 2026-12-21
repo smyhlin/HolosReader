@@ -43,7 +43,7 @@ data class PublicationLocator(
         if (contentSha256 != null) append(",\"sha\":").append(jsonStr(contentSha256))
         append(",\"si\":").append(spineIndex)
         append(",\"href\":").append(jsonStr(spineHref))
-        append(",\"occ\":").append(hrefOccurrence)
+        if (hasExplicitOccurrence) append(",\"occ\":").append(hrefOccurrence)
         append(",\"bi\":").append(blockIndex)
         if (anchorId != null) append(",\"frag\":").append(jsonStr(anchorId))
         append(",\"unit\":").append(jsonStr(offsetUnit.wireName))
@@ -166,6 +166,16 @@ object PublicationLocatorResolver {
      * Clamps [offset] into `[0, text.length]` without splitting a UTF-16 surrogate pair
      * or detaching a trailing Unicode combining mark from its base character.
      */
+    fun safePrefix(text: String, maxUnits: Int, expandForward: Boolean = false): String {
+        if (maxUnits <= 0 || text.isEmpty()) return ""
+        if (text.length <= maxUnits) return text
+        var end = clampToSafeUtf16Boundary(text, maxUnits, expandForward = expandForward)
+        if (!expandForward && end > maxUnits) {
+            end = clampToSafeUtf16Boundary(text, maxUnits - 1, expandForward = false)
+        }
+        return text.substring(0, end.coerceIn(0, text.length))
+    }
+
     fun clampToSafeUtf16Boundary(text: String, offset: Int, expandForward: Boolean = false): Int {
         var idx = offset.coerceIn(0, text.length)
         if (idx == 0 || idx == text.length) return idx
@@ -362,10 +372,40 @@ object PublicationLocatorResolver {
                 if (locator.quote.isEmpty()) {
                     return LocatorResolution.Relocated(resolvedSpineIndex, anchored.index, 0, 0, "anchor_match")
                 }
-                val idx = anchored.text.indexOf(locator.quote)
-                if (idx >= 0) {
+                data class AnchorHit(val start: Int, val end: Int, val score: Int)
+                val anchorHits = ArrayList<AnchorHit>()
+                var pos = anchored.text.indexOf(locator.quote)
+                while (pos >= 0) {
+                    val end = pos + locator.quote.length
+                    val score = contextScore(anchored.text, pos, end, locator.prefixContext, locator.suffixContext)
+                    anchorHits.add(AnchorHit(pos, end, score))
+                    pos = anchored.text.indexOf(locator.quote, pos + 1)
+                }
+                if (anchorHits.size == 1) {
+                    val h = anchorHits[0]
                     return LocatorResolution.Relocated(
-                        resolvedSpineIndex, anchored.index, idx, idx + locator.quote.length, "anchor_quote_match",
+                        resolvedSpineIndex, anchored.index, h.start, h.end, "anchor_quote_match",
+                    )
+                }
+                if (anchorHits.size > 1) {
+                    val best = anchorHits.maxOf { it.score }
+                    val top = anchorHits.filter { it.score == best }
+                    if (best > 0 && top.size == 1) {
+                        val h = top[0]
+                        return LocatorResolution.Relocated(
+                            resolvedSpineIndex, anchored.index, h.start, h.end, "anchor_context_disambiguated",
+                        )
+                    }
+                    return LocatorResolution.Ambiguous(
+                        anchorHits.map { h ->
+                            LocatorResolution.Candidate(
+                                spineIndex = resolvedSpineIndex,
+                                blockIndex = anchored.index,
+                                startOffset = h.start,
+                                endOffset = h.end,
+                                excerpt = PublicationLocatorResolver.safePrefix(anchored.text, 120),
+                            )
+                        },
                     )
                 }
             }
@@ -405,7 +445,7 @@ object PublicationLocatorResolver {
                     blockIndex = h.block.index,
                     startOffset = h.start,
                     endOffset = h.end,
-                    excerpt = h.block.text.take(120),
+                    excerpt = PublicationLocatorResolver.safePrefix(h.block.text, 120),
                 )
             },
         )

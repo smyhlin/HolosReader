@@ -22,6 +22,10 @@ class ReaderSleepAndLoopCoordinator(
         private set
 
     @Volatile
+    var sleepDeadlineElapsedMs: Long = 0L
+        private set
+
+    @Volatile
     var sleepAtChapterEnd: Boolean = false
         private set
 
@@ -30,6 +34,7 @@ class ReaderSleepAndLoopCoordinator(
         sleepAtChapterEnd = false
         val clamped = minutes.coerceAtLeast(0)
         sleepTimerPreset = clamped
+        sleepDeadlineElapsedMs = if (clamped > 0) runCatching { android.os.SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L } + clamped * 60_000L else 0L
         if (clamped > 0) {
             val gen = timerGen.incrementAndGet()
             val delayMs = clamped * 60_000L
@@ -37,6 +42,8 @@ class ReaderSleepAndLoopCoordinator(
                 if (timerGen.get() != gen) return@Runnable
                 cancelScheduled = null
                 sleepTimerPreset = 0
+        sleepDeadlineElapsedMs = 0L
+                sleepDeadlineElapsedMs = 0L
                 sleepAtChapterEnd = false
                 onSleepStateChanged()
                 onTimedSleepExpired()
@@ -52,6 +59,7 @@ class ReaderSleepAndLoopCoordinator(
         timerGen.incrementAndGet()
         sleepAtChapterEnd = enabled
         sleepTimerPreset = if (enabled) -1 else 0
+        sleepDeadlineElapsedMs = 0L
         onSleepStateChanged()
     }
 
@@ -63,6 +71,7 @@ class ReaderSleepAndLoopCoordinator(
         sleepAtChapterEnd = false
         if (sleepTimerPreset == -1) {
             sleepTimerPreset = 0
+        sleepDeadlineElapsedMs = 0L
         }
         onSleepStateChanged()
         return true
@@ -77,6 +86,7 @@ class ReaderSleepAndLoopCoordinator(
         timerGen.incrementAndGet()
         sleepAtChapterEnd = false
         sleepTimerPreset = 0
+        sleepDeadlineElapsedMs = 0L
         onClearTtsSleepAndLoop()
         onSleepStateChanged()
     }
@@ -86,6 +96,7 @@ class ReaderSleepAndLoopCoordinator(
         timerGen.incrementAndGet()
         sleepAtChapterEnd = false
         sleepTimerPreset = 0
+        sleepDeadlineElapsedMs = 0L
     }
 
     private fun cancelPendingTimer() {

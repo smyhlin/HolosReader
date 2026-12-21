@@ -72,4 +72,25 @@ class BookSearchTest {
         assertEquals(2, totalHits)
         assertTrue("Expected 6000-chapter scan < 5000ms, was ${elapsedMs}ms", elapsedMs < 5000L)
     }
+
+    @Test
+    fun softHyphenMatchesPlainWordInBothStressModesAndMapsExactOffsets() {
+        val literal = "бібліо\u00ADтека і бібліотека"
+        val visibleHyphen = "бібліо-тека"
+        for (ignoreAcute in listOf(true, false)) {
+            val hits = BookSearchNormalizer.findAllMatches(literal, "бібліотека", ignoreCombiningAcute = ignoreAcute)
+            assertEquals("ignoreAcute=$ignoreAcute hit count", 2, hits.size)
+            assertEquals(0 until 11, hits[0])
+            assertEquals("бібліо\u00ADтека", literal.substring(hits[0]))
+            assertEquals(14 until 24, hits[1])
+            assertEquals("бібліотека", literal.substring(hits[1]))
+
+            val queryWithShy = BookSearchNormalizer.findAllMatches("бібліотека", "бібліо\u00ADтека", ignoreCombiningAcute = ignoreAcute)
+            assertEquals(1, queryWithShy.size)
+            assertEquals(0 until 10, queryWithShy[0])
+
+            val visibleHits = BookSearchNormalizer.findAllMatches(visibleHyphen, "бібліотека", ignoreCombiningAcute = ignoreAcute)
+            assertTrue("visible hyphen must stay significant", visibleHits.isEmpty())
+        }
+    }
 }

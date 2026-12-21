@@ -130,7 +130,7 @@ object LocalAudiobookInstrumentedTests {
                 waitUntil(5_000L) { ctrl.isPlaying && !ctrl.isPaused && ctrl.getCurrentGlobalPositionMs() >= 2_000L }
                 SystemClock.sleep(500L)
                 inst.runOnMainSync {
-                    check(act1.addBookmarkAtCurrentPosition()) { "Failed to add bookmark" }
+                    check(act1.addBookmarkAtCurrentPosition() == BookDatabase.AudiobookBookmarkInsertResult.SAVED) { "Failed to add bookmark" }
                 }
 
                 // 4. Verify ReaderAudioService notification & MediaSession controls on AVD

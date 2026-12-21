@@ -93,6 +93,10 @@ internal data class ReaderAdaptivePlan(
     }
 
     val isSingle: Boolean get() = voiceIds.all { it == voiceIds.first() }
+
+    /** R846: True when live playback selection (voices, live recipes, live rate) matches regardless of aggregate offline catalog recipe refreshes. */
+    fun matchesLivePlaybackSelection(other: ReaderAdaptivePlan?): Boolean =
+        other != null && voiceIds == other.voiceIds && liveRecipes == other.liveRecipes && liveRate == other.liveRate
     val supportsOffline: Boolean
         get() = offlineRecipe != READER_LIVE_ONLY_OFFLINE_RECIPE &&
             offlineRecipes.none { it == READER_LIVE_ONLY_OFFLINE_RECIPE }

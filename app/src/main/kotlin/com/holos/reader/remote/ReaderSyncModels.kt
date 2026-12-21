@@ -1,5 +1,6 @@
 package com.holos.reader.remote
 
+import com.holos.reader.epub.PublicationLocator
 import com.holos.reader.util.BoundedJson
 import java.io.IOException
 import java.text.Normalizer
@@ -155,6 +156,12 @@ class SyncPayloadTooLargeException(
     val maxBytes: Int = SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES,
 ) : IllegalArgumentException("Sync payload ($payloadBytes UTF-8 bytes) exceeds server limit ($maxBytes bytes)")
 
+data class SyncPositionConflictDisplayInfo(
+    val resolvedSpineIndex: Int,
+    val resolvedBlockIndex: Int,
+    val isDifferentEdition: Boolean,
+)
+
 data class SyncAnnotationConflictView(
     val conflict: SyncConflictRecord,
     val localOp: SyncOp,
@@ -181,15 +188,26 @@ object SyncConflictPresentation {
     fun filterReviewableConflicts(
         conflicts: List<SyncConflictRecord>,
         bookId: String? = null,
+        currentPositionRevision: ((bookId: String, syncId: String, scope: String) -> Long)? = null,
     ): List<SyncConflictRecord> {
         val eligible = conflicts.filter { conflict ->
-            if (bookId == null) {
+            val include = if (bookId == null) {
                 conflict.entityType == SyncEntityType.ANNOTATION ||
                     conflict.entityType == SyncEntityType.POSITION ||
                     conflict.blocksPush
             } else {
                 conflict.entityType == SyncEntityType.ANNOTATION && conflict.bookId == bookId
             }
+            if (!include) return@filter false
+            // R837: Exclude non-blocking POSITION conflicts superseded by a newer applied revision.
+            if (conflict.entityType == SyncEntityType.POSITION &&
+                !conflict.blocksPush &&
+                currentPositionRevision != null &&
+                conflict.serverRevision < currentPositionRevision(conflict.bookId, conflict.syncId, conflict.destinationScope)
+            ) {
+                return@filter false
+            }
+            true
         }
         val latestIdByKey = HashMap<Triple<SyncEntityType, String, String>, Long>()
         for (c in eligible) {
@@ -200,6 +218,19 @@ object SyncConflictPresentation {
         return eligible.filter { c ->
             latestIdByKey[Triple(c.entityType, c.syncId, c.destinationScope)] == c.id
         }
+    }
+
+    /** R836: Formats the verified local destination of a reading-position conflict. */
+    fun formatPositionRemoteDisplay(
+        info: SyncPositionConflictDisplayInfo,
+        isUkrainian: Boolean,
+    ): String {
+        val chapter = info.resolvedSpineIndex + 1
+        val block = info.resolvedBlockIndex + 1
+        val base = if (isUkrainian) "Розділ $chapter, блок $block" else "Chapter $chapter, block $block"
+        if (!info.isDifferentEdition) return base
+        val note = if (isUkrainian) "(зіставлено з іншого видання)" else "(matched from another edition)"
+        return "$base\n$note"
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -300,6 +331,28 @@ object SyncWireCodec {
      * containing `|` uses length-prefixed `work2:<tLen>:<title>|<aLen>:<author>` so title/author
      * boundaries never collide, and oversized strings truncate on a safe boundary with a SHA-256 suffix.
      */
+    internal fun hasControlChars(value: String): Boolean =
+        value.any { it < ' ' || it == '\u007F' }
+
+    private fun stripControlChars(value: String): String =
+        buildString(value.length) {
+            for (ch in value) {
+                if (ch < ' ' || ch == '\u007F') append(' ') else append(ch)
+            }
+        }.trim().replace(Regex("\\s+"), " ")
+
+    /**
+     * R824: Sanitizes a persisted non-printable editionGroupId into a collision-resistant
+     * printable identifier within the 256-byte UTF-8 sync wire limit.
+     */
+    internal fun sanitizePersistedEditionGroupId(raw: String): String {
+        if (!hasControlChars(raw)) return raw
+        val cleaned = stripControlChars(raw)
+        val suffix = "#ctl:" + sha256Hex(raw).take(12)
+        val budget = MAX_EDITION_GROUP_UTF8_BYTES - suffix.length
+        return cleaned.substring(0, utf8PrefixEnd(cleaned, budget)) + suffix
+    }
+
     fun editionGroupId(title: String, author: String): String {
         val normTitle = Normalizer.normalize(title, Normalizer.Form.NFC)
             .trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
@@ -319,20 +372,61 @@ object SyncWireCodec {
         val canonical = editionGroupId(title, author)
         if (incomingEditionGroupId == canonical) return true
         if (incomingEditionGroupId == legacyUnnormalizedEditionGroupId(title, author)) return true
+        val parsedWork2 = parseWork2Fields(incomingEditionGroupId)
+        if (parsedWork2 != null) {
+            return editionGroupId(parsedWork2.first, parsedWork2.second) == canonical
+        }
         val normalizedIncoming = Normalizer.normalize(incomingEditionGroupId, Normalizer.Form.NFC)
         return normalizedIncoming == canonical
     }
 
+    /**
+     * R682: Parses `work2:<tLen>:<title>|<aLen>:<author>` using original UTF-16 counts before normalization.
+     * Rejects truncated counts, missing delimiters, or trailing garbage without guessing.
+     */
+    private fun parseWork2Fields(raw: String): Pair<String, String>? {
+        if (!raw.startsWith("work2:")) return null
+        val tColon = raw.indexOf(':', 6)
+        if (tColon <= 6) return null
+        val tLenStr = raw.substring(6, tColon)
+        if (tLenStr.any { it !in '0'..'9' }) return null
+        val tLen = tLenStr.toIntOrNull() ?: return null
+        val tStart = tColon + 1
+        val tEnd = tStart + tLen
+        if (tEnd >= raw.length || raw[tEnd] != '|') return null
+        val aColon = raw.indexOf(':', tEnd + 1)
+        if (aColon <= tEnd + 1) return null
+        val aLenStr = raw.substring(tEnd + 1, aColon)
+        if (aLenStr.any { it !in '0'..'9' }) return null
+        val aLen = aLenStr.toIntOrNull() ?: return null
+        val aStart = aColon + 1
+        val aEnd = aStart + aLen
+        if (aEnd != raw.length) return null
+        return raw.substring(tStart, tEnd) to raw.substring(aStart, aEnd)
+    }
+
     private fun formatBoundedEditionGroupId(normTitle: String, normAuthor: String): String {
-        val full = if ('|' in normTitle || '|' in normAuthor) {
+        val rawFull = if ('|' in normTitle || '|' in normAuthor) {
             "work2:${normTitle.length}:$normTitle|${normAuthor.length}:$normAuthor"
         } else {
             "work:$normTitle|$normAuthor"
         }
-        if (utf8PrefixEnd(full, MAX_EDITION_GROUP_UTF8_BYTES) == full.length) return full
-        val hashSuffix = "#" + sha256Hex(full).take(16)
+        if (hasControlChars(rawFull)) {
+            val cleanTitle = stripControlChars(normTitle)
+            val cleanAuthor = stripControlChars(normAuthor)
+            val cleanFull = if ('|' in cleanTitle || '|' in cleanAuthor) {
+                "work2:${cleanTitle.length}:$cleanTitle|${cleanAuthor.length}:$cleanAuthor"
+            } else {
+                "work:$cleanTitle|$cleanAuthor"
+            }
+            val ctlSuffix = "#ctl:" + sha256Hex(rawFull).take(12)
+            val budget = MAX_EDITION_GROUP_UTF8_BYTES - ctlSuffix.length
+            return cleanFull.substring(0, utf8PrefixEnd(cleanFull, budget)) + ctlSuffix
+        }
+        if (utf8PrefixEnd(rawFull, MAX_EDITION_GROUP_UTF8_BYTES) == rawFull.length) return rawFull
+        val hashSuffix = "#" + sha256Hex(rawFull).take(16)
         val budget = MAX_EDITION_GROUP_UTF8_BYTES - hashSuffix.length
-        return full.substring(0, utf8PrefixEnd(full, budget)) + hashSuffix
+        return rawFull.substring(0, utf8PrefixEnd(rawFull, budget)) + hashSuffix
     }
 
     private fun utf8PrefixEnd(value: String, budget: Int): Int {
@@ -436,9 +530,33 @@ object SyncWireCodec {
     ): String = buildString(256) {
         append("{\"chapterIndex\":").append(chapterIndex)
         append(",\"blockIndex\":").append(blockIndex)
-        append(",\"excerpt\":").append(jsonStr(excerpt.take(256)))
+        append(",\"excerpt\":").append(jsonStr(com.holos.reader.epub.PublicationLocatorResolver.safePrefix(excerpt, 256)))
         if (!locatorJson.isNullOrBlank()) append(",\"locatorJson\":").append(jsonStr(locatorJson))
         append('}')
+    }
+
+    /**
+     * Encodes a bookmark payload for the sync wire while preserving the full local locator in SQLite.
+     * If the final UTF-8 JSON exceeds [MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES], retries once without the
+     * optional HTML fragment (`anchorId`) so quote/context coordinates can still sync (#691).
+     */
+    fun encodeBookmarkPayloadForWire(
+        chapterIndex: Int,
+        blockIndex: Int,
+        excerpt: String,
+        locator: PublicationLocator?,
+    ): String {
+        val full = encodeBookmarkPayload(chapterIndex, blockIndex, excerpt, locator?.toJson())
+        if (isPayloadWithinServerLimit(full)) return full
+        if (locator != null && !locator.anchorId.isNullOrEmpty()) {
+            return encodeBookmarkPayload(
+                chapterIndex,
+                blockIndex,
+                excerpt,
+                locator.copy(anchorId = null).toJson(),
+            )
+        }
+        return full
     }
 
     fun encodeAnnotationPayload(

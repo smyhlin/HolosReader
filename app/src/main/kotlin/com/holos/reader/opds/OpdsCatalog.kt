@@ -411,7 +411,11 @@ private fun normalizeOpdsFilterText(text: String): String =
 private fun tokenizeOpdsFilter(query: String): List<String> =
     normalizeOpdsFilterText(query.trim()).split(Regex("\\s+")).filter { it.isNotEmpty() }
 
-internal fun filterOpdsEntries(entries: List<OpdsEntry>, query: String): List<OpdsEntry> {
+internal fun filterOpdsEntries(
+    entries: List<OpdsEntry>,
+    query: String,
+    isSeriesView: Boolean = false,
+): List<OpdsEntry> {
     val tokens = tokenizeOpdsFilter(query)
     if (tokens.isEmpty()) return entries
     return entries.filter { entry ->
@@ -420,9 +424,21 @@ internal fun filterOpdsEntries(entries: List<OpdsEntry>, query: String): List<Op
             entry.authors.forEach { append(it).append(' ') }
             entry.summary?.let { append(it).append(' ') }
             entry.series?.let { append(it).append(' ') }
+            entry.seriesPosition?.let { append(it).append(' ') }
             entry.section?.let { append(it).append(' ') }
             entry.language?.let { append(it).append(' ') }
             entry.acquisitionTitle?.let { append(it).append(' ') }
+            // R816: Include displayed localized volume labels when filtering inside a series view.
+            if (isSeriesView) {
+                val parsed = parseOpdsVolume(entry)
+                val volNum = parsed?.volumeNumber
+                if (volNum != null) {
+                    val formatted = formatOpdsVolumeNumber(volNum)
+                    append("Volume ").append(formatted).append(' ')
+                    append("Том ").append(formatted).append(' ')
+                }
+                parsed?.volumeSuffix?.takeIf(String::isNotBlank)?.let { append(it).append(' ') }
+            }
         })
         tokens.all { it in haystack }
     }
@@ -443,8 +459,12 @@ internal fun filterOpdsUnsupportedEntries(
     }
 }
 
-internal fun filterOpdsFeedPage(feed: OpdsFeed, query: String): OpdsFilteredPage = OpdsFilteredPage(
-    entries = filterOpdsEntries(feed.entries, query),
+internal fun filterOpdsFeedPage(
+    feed: OpdsFeed,
+    query: String,
+    isSeriesView: Boolean = false,
+): OpdsFilteredPage = OpdsFilteredPage(
+    entries = filterOpdsEntries(feed.entries, query, isSeriesView = isSeriesView),
     unsupported = filterOpdsUnsupportedEntries(feed.unsupported, query),
 )
 
@@ -482,7 +502,7 @@ private val OPDS_VOL_TOKEN_REGEX = Regex(
 )
 private val OPDS_HASH_VOL_REGEX = Regex("""#0*(\d+(?:[.,]\d+)?)(?=$|[\s_\-.)\]])""")
 private val OPDS_INLINE_SUFFIX_REGEX = Regex(
-    """(?i)(?:\s*[,:\-–—]\s*|\s+)(?:vol(?:ume)?|том|т\.|book|книга|#)\.?\s*0*(\d+(?:[.,]\d+)?)(?:.*)?$"""
+    """(?i)(?:\s*[,:\-–—]\s*|\s+)(?:vol(?:ume)?|том|т\.|book|книга|#)\.?\s*0*(\d+(?:[.,]\d+)?)(?:\b.*)?$"""
 )
 private val OPDS_TRAILING_NUM_REGEX = Regex(
     """(?i)(?:^|[\s_\-.])0*(\d+(?:[.,]\d+)?)(?:[\s_\-.]*(?:ua|uk|en|ru|jp|epub|final|v\d+|rev\d+))*$"""
@@ -499,11 +519,32 @@ internal fun formatOpdsVolumeNumber(num: Double): String {
 }
 
 private fun normalizeOpdsSeriesKey(raw: String): String =
-    raw.lowercase(Locale.ROOT)
+    java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFC).lowercase(Locale.ROOT)
         .replace(Regex("""[\s ]+"""), " ")
         .trim()
         .trimEnd(':', '-', '–', '—', ',', '.')
         .trim()
+
+private fun normalizeOpdsAuthorKey(authors: List<String>): String =
+    authors.map { normalizeOpdsSeriesKey(it) }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .sorted()
+        .joinToString(",")
+
+private fun scopedOpdsSeriesKey(labelKey: String, authors: List<String>): String {
+    val authorKey = normalizeOpdsAuthorKey(authors)
+    return if (authorKey.isEmpty()) labelKey else "$labelKey|by:$authorKey"
+}
+
+private fun extractOpdsExplicitVolumeMarker(text: String?): Double? {
+    if (text.isNullOrBlank()) return null
+    val cleaned = text.trim().removeSuffix(".epub").removeSuffix(".EPUB")
+    val match = OPDS_VOL_TOKEN_REGEX.find(cleaned) ?: OPDS_HASH_VOL_REGEX.find(cleaned)
+    val raw = match?.groupValues?.getOrNull(1)?.replace(',', '.') ?: return null
+    val parsed = raw.toDoubleOrNull() ?: return null
+    return if (parsed in 0.0..9999.0) parsed else null
+}
 
 private fun extractOpdsVolumeNumber(text: String?): Double? {
     if (text.isNullOrBlank()) return null
@@ -531,15 +572,16 @@ internal fun parseOpdsVolume(entry: OpdsEntry): OpdsParsedVolume? {
     // 1. Explicit OPDS series metadata
     val explicitSeries = entry.series?.trim()?.takeIf { it.isNotBlank() }
     if (explicitSeries != null) {
-        val key = normalizeOpdsSeriesKey(explicitSeries)
-        if (key.length >= 2) {
+        val labelKey = normalizeOpdsSeriesKey(explicitSeries)
+        if (labelKey.length >= 2) {
+            val scopedKey = scopedOpdsSeriesKey(labelKey, entry.authors)
             val volNum = entry.seriesPosition?.replace(',', '.')?.toDoubleOrNull()
-                ?: extractOpdsVolumeNumber(entry.title)
-                ?: extractOpdsVolumeNumber(entry.acquisitionTitle)
+                ?: extractOpdsExplicitVolumeMarker(entry.title)
+                ?: extractOpdsExplicitVolumeMarker(entry.acquisitionTitle)
             return OpdsParsedVolume(
                 entry = entry,
                 seriesTitle = explicitSeries,
-                seriesKey = key,
+                seriesKey = scopedKey,
                 volumeNumber = volNum,
                 volumeSuffix = entry.seriesPosition?.takeIf { it.isNotBlank() },
             )
@@ -558,13 +600,13 @@ internal fun parseOpdsVolume(entry: OpdsEntry): OpdsParsedVolume? {
         val looksLikeVolOrFile = volNum != null ||
             right.contains('_') ||
             right.endsWith(".epub", ignoreCase = true) ||
-            Regex("""(?i)(vol|volume|том|book|part|ss|ex|extra|prologue|epilogue|side|afterword|bonus)""").containsMatchIn(right)
-        val key = normalizeOpdsSeriesKey(left)
-        if (key.length >= 2 && right.isNotBlank() && looksLikeVolOrFile) {
+            Regex("""(?i)\b(vol|volume|том|book|part|ss|ex|extra|prologue|epilogue|side|afterword|bonus)\b""").containsMatchIn(right)
+        val labelKey = normalizeOpdsSeriesKey(left)
+        if (labelKey.length >= 2 && right.isNotBlank() && looksLikeVolOrFile) {
             return OpdsParsedVolume(
                 entry = entry,
                 seriesTitle = left,
-                seriesKey = key,
+                seriesKey = scopedOpdsSeriesKey(labelKey, entry.authors),
                 volumeNumber = volNum,
                 volumeSuffix = cleanOpdsVolumeSuffix(right),
             )
@@ -577,12 +619,12 @@ internal fun parseOpdsVolume(entry: OpdsEntry): OpdsParsedVolume? {
         val left = title.substring(0, inlineMatch.range.first).trim().trimEnd(',', ':', '-', '–', '—').trim()
         val right = title.substring(inlineMatch.range.first).trim().trimStart(',', ':', '-', '–', '—').trim()
         val volNum = inlineMatch.groupValues.getOrNull(1)?.replace(',', '.')?.toDoubleOrNull()
-        val key = normalizeOpdsSeriesKey(left)
-        if (key.length >= 2 && volNum != null && volNum in 0.0..9999.0) {
+        val labelKey = normalizeOpdsSeriesKey(left)
+        if (labelKey.length >= 2 && volNum != null && volNum in 0.0..9999.0) {
             return OpdsParsedVolume(
                 entry = entry,
                 seriesTitle = left,
-                seriesKey = key,
+                seriesKey = scopedOpdsSeriesKey(labelKey, entry.authors),
                 volumeNumber = volNum,
                 volumeSuffix = cleanOpdsVolumeSuffix(right),
             )

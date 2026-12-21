@@ -1,7 +1,7 @@
 {
   "schemaVersion": "uk-pronunciation-corpus-v1",
   "preparedTextMode": "reader-prepared-v1",
-  "preparationRevision": "uk-reader-stress-v3",
+  "preparationRevision": "uk-reader-stress-v4",
   "license": "CC0-1.0",
   "description": "Shared versioned synthetic/redistributable Ukrainian pronunciation regression corpus for HolosReader (#228) and HolosReaderServer (#37).",
   "normalizationCases": [

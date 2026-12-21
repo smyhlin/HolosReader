@@ -288,6 +288,14 @@ object SyncLocalStore {
         db.execSQL("UPDATE sync_outbox SET parked_for_recovery = 1 WHERE event_id = ?", arrayOf(eventId))
     }
 
+    /** Isolates an oversized outbox row from batch selection without altering its ID or bytes (#691). */
+    internal fun isolateOversizedOutbox(db: SQLiteDatabase, eventId: String) {
+        db.execSQL("UPDATE sync_outbox SET parked_for_recovery = 3 WHERE event_id = ?", arrayOf(eventId))
+    }
+
+    internal fun listIsolatedOversizedOutbox(db: SQLiteDatabase, scope: String): List<SyncOutboxEvent> =
+        listOutboxRows(db, "destination_scope = ? AND parked_for_recovery = 3", arrayOf(scope))
+
     internal fun listParkedOutbox(db: SQLiteDatabase, scope: String): List<SyncOutboxEvent> =
         listOutboxRows(db, "destination_scope = ? AND parked_for_recovery = 1", arrayOf(scope))
 
@@ -501,6 +509,26 @@ object SyncLocalStore {
             ).use { c ->
                 while (c.moveToNext()) {
                     val scope = c.getString(0)?.trim().orEmpty()
+                    if (scope.isNotBlank()) {
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO sync_pending_rehydration(log_scope, book_sha256) VALUES (?, ?)",
+                            arrayOf<Any>(scope, sha),
+                        )
+                    }
+                }
+            }
+            // R665: Also schedule restoration for scopes with a positive last_own_event:<scope>
+            // push anchor even when the first pull never succeeded (absent/zero pull checkpoint).
+            db.rawQuery(
+                "SELECT key, value FROM sync_state WHERE key LIKE 'last_own_event:%'",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0) ?: continue
+                    val value = c.getString(1) ?: continue
+                    val seq = value.substringBefore(':').toLongOrNull() ?: 0L
+                    if (seq <= 0L) continue
+                    val scope = key.removePrefix("last_own_event:").trim()
                     if (scope.isNotBlank()) {
                         db.execSQL(
                             "INSERT OR IGNORE INTO sync_pending_rehydration(log_scope, book_sha256) VALUES (?, ?)",
@@ -774,6 +802,40 @@ object SyncLocalStore {
     internal fun getAnnotationOversizedBytes(db: SQLiteDatabase, scope: String, syncId: String): Int? =
         getState(db, "oversized_ann:$scope:$syncId")?.toIntOrNull()
 
+    internal fun setBookmarkOversizedBytes(db: SQLiteDatabase, scope: String, syncId: String, payloadBytes: Int?) {
+        val key = "oversized_bm:$scope:$syncId"
+        if (payloadBytes == null) {
+            db.delete("sync_state", "key = ?", arrayOf(key))
+        } else {
+            setState(db, key, payloadBytes.toString())
+        }
+    }
+
+    internal fun getBookmarkOversizedBytes(db: SQLiteDatabase, scope: String, syncId: String): Int? =
+        getState(db, "oversized_bm:$scope:$syncId")?.toIntOrNull()
+
+    internal fun getOversizedBookmarkIdsForBook(
+        db: SQLiteDatabase,
+        bookId: String,
+        scope: String? = null,
+    ): Set<Long> {
+        val out = HashSet<Long>()
+        val scopeFilter = if (scope.isNullOrBlank()) "" else " AND b.sync_owner_scope = ?"
+        val args = if (scope.isNullOrBlank()) arrayOf(bookId) else arrayOf(bookId, scope)
+        db.rawQuery(
+            """
+            SELECT b.id FROM bookmarks b
+            INNER JOIN sync_state s
+              ON s.key = ('oversized_bm:' || b.sync_owner_scope || ':' || b.sync_id)
+            WHERE b.book_id = ? AND b.sync_owner_scope IS NOT NULL AND b.sync_id IS NOT NULL$scopeFilter
+            """.trimIndent(),
+            args,
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.getLong(0))
+        }
+        return out
+    }
+
     fun ensureBookmarkSyncId(db: SQLiteDatabase, bookmarkId: Long): Pair<String, Long> {
         db.rawQuery(
             "SELECT sync_id, sync_revision FROM bookmarks WHERE id = ? LIMIT 1",
@@ -823,7 +885,7 @@ object SyncLocalStore {
                     put("book_id", bookId)
                     put("chapter_idx", chapterIndex)
                     put("block_idx", blockIndex)
-                    put("excerpt", excerpt.take(256))
+                    put("excerpt", PublicationLocatorResolver.safePrefix(excerpt, 256))
                     put("locator_json", locatorJson)
                     put("sync_revision", revision)
                 }
@@ -835,7 +897,7 @@ object SyncLocalStore {
             put("book_id", bookId)
             put("chapter_idx", chapterIndex)
             put("block_idx", blockIndex)
-            put("excerpt", excerpt.take(256))
+            put("excerpt", PublicationLocatorResolver.safePrefix(excerpt, 256))
             put("created_at", createdAtMs)
             put("locator_json", locatorJson)
             put("sync_id", syncId)
@@ -926,7 +988,7 @@ object SyncLocalStore {
                     put("kind", kind.code)
                     put("color_hex", colorHex)
                     put("note_text", noteText)
-                    put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
+                    put("quote", AnnotationQuoteRecovery.recoverFullQuote(quote, startOffset, endOffset, locatorJson))
                     put("spine_idx", spineIndex)
                     put("block_idx", blockIndex)
                     put("start_offset", startOffset)
@@ -945,7 +1007,7 @@ object SyncLocalStore {
             put("kind", kind.code)
             put("color_hex", colorHex)
             put("note_text", noteText)
-            put("quote", SyncWireCodec.truncateUtf16Safe(quote, 512))
+            put("quote", AnnotationQuoteRecovery.recoverFullQuote(quote, startOffset, endOffset, locatorJson))
             put("spine_idx", spineIndex)
             put("block_idx", blockIndex)
             put("start_offset", startOffset)
@@ -980,7 +1042,7 @@ object SyncLocalStore {
                 kind = AnnotationKind.fromCode(c.getString(2)),
                 colorHex = c.getString(3),
                 noteText = c.getString(4),
-                quote = c.getString(5),
+                quote = AnnotationQuoteRecovery.recoverFullQuote(c.getString(5), c.getInt(8), c.getInt(9), if (c.isNull(10)) null else c.getString(10)),
                 spineIndex = c.getInt(6),
                 blockIndex = c.getInt(7),
                 startOffset = c.getInt(8),
@@ -1196,6 +1258,7 @@ object SyncLocalStore {
     private fun canEditBinding(db: SQLiteDatabase, type: SyncEntityType, syncId: String, scope: String, proven: Boolean): Boolean =
         proven || hasPendingOutboxFor(db, type, syncId, scope) || blockingConflictId(db, type, syncId, scope) != null ||
             (type == SyncEntityType.ANNOTATION && getAnnotationOversizedBytes(db, scope, syncId) != null) ||
+            (type == SyncEntityType.BOOKMARK && getBookmarkOversizedBytes(db, scope, syncId) != null) ||
             (rebuildThrough(db, scope) != null && hasParkedOutboxFor(db, type, syncId, scope))
 
     private fun bindingFilter(ownerScope: String?): String =

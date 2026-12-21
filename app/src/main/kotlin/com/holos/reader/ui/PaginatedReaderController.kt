@@ -91,6 +91,7 @@ class PaginatedReaderController(
     private var currentAnchorBlock: Int = 0
     private var layoutInvalidationCount: Int = 0
     private var wholePageRedrawCount: Int = 0
+    private var a11yFocusGen: Long = 0L
     private var stationaryRedrawSkippedCount: Int = 0
     private var renderedBlockViews: MutableMap<Int, View> = LinkedHashMap()
     private var overrideViewportSize: Pair<Int, Int>? = null
@@ -113,6 +114,7 @@ class PaginatedReaderController(
     private var downY = 0f
     private var downTimeMs = 0L
     private var trackingSwipe = false
+    private var selectionOwnedGesture = false
     private var velocityTracker: VelocityTracker? = null
 
     init {
@@ -152,8 +154,17 @@ class PaginatedReaderController(
             }
 
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                    selectionOwnedGesture = hasActiveTextSelection()
+                }
                 val handled = super.dispatchTouchEvent(ev)
+                if (hasActiveTextSelection()) {
+                    selectionOwnedGesture = true
+                }
                 handleTouchEventTracking(ev)
+                if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    selectionOwnedGesture = false
+                }
                 return handled
             }
         }.apply {
@@ -262,6 +273,11 @@ class PaginatedReaderController(
     private fun handleTouchEventTracking(ev: MotionEvent) {
         when (ev.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
+                if (selectionOwnedGesture || hasActiveTextSelection()) {
+                    selectionOwnedGesture = true
+                    trackingSwipe = false
+                    return
+                }
                 velocityTracker?.addMovement(ev)
                 val dx = ev.x - downX
                 val dy = ev.y - downY
@@ -280,7 +296,10 @@ class PaginatedReaderController(
                 val dy = ev.y - downY
                 val width = spreadContainer.width
                 val height = spreadContainer.height
-                if (hasActiveTextSelection()) return
+                if (selectionOwnedGesture || hasActiveTextSelection()) {
+                    trackingSwipe = false
+                    return
+                }
 
                 if (trackingSwipe) {
                     val dir = ChapterSwipePolicy.resolveCommittedDirection(
@@ -509,7 +528,7 @@ class PaginatedReaderController(
             renderCurrentSpread(fromUserGesture = false, announceForA11y = false)
         }
         if (focusAccessibility) {
-            focusFirstVisibleBlockForAccessibility()
+            focusBlockForAccessibility(clamped)
         }
     }
 
@@ -575,7 +594,9 @@ class PaginatedReaderController(
             updateStaticStatusLabel(result, currentSpreadIndex, null)
             callbacks.onSpreadChanged(spread, currentAnchorBlock, fromUserGesture)
 
-            if (announceForA11y) {
+            if (!announceForA11y) {
+                a11yFocusGen++
+            } else {
                 focusFirstVisibleBlockForAccessibility()
                 if (!callbacks.isAudioPlaying()) {
                     val (_, a11y) = PaginatedReflowEngine.formatPaginatedFooter(
@@ -649,12 +670,37 @@ class PaginatedReaderController(
         return false
     }
 
+    fun refreshVisibleBlocksInPlace() {
+        if (renderedBlockViews.isEmpty()) return
+        val palette = UiTheme.readerPalette(prefs)
+        for ((blockIdx, view) in renderedBlockViews) {
+            callbacks.updateBlockHighlightInPlace(view, blockIdx, palette)
+        }
+    }
+
     fun focusFirstVisibleBlockForAccessibility() {
-        val firstView = renderedBlockViews.values.firstOrNull() ?: return
-        firstView.post {
-            firstView.requestFocus()
-            firstView.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
-            firstView.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+        val spread = pagination?.spreadAt(currentSpreadIndex)
+        val logicalIndices = if (spread != null) {
+            spread.primaryPage.blockIndices + spread.secondaryPage?.blockIndices.orEmpty()
+        } else {
+            renderedBlockViews.keys.sorted()
+        }
+        val targetBlockIdx = logicalIndices.firstOrNull { idx ->
+            val v = renderedBlockViews[idx]
+            v != null && v.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        } ?: logicalIndices.firstOrNull { renderedBlockViews.containsKey(it) } ?: return
+        focusBlockForAccessibility(targetBlockIdx)
+    }
+
+    fun focusBlockForAccessibility(blockIndex: Int) {
+        val gen = ++a11yFocusGen
+        rootView.post {
+            if (a11yFocusGen != gen) return@post
+            val view = renderedBlockViews[blockIndex] ?: return@post
+            if (!view.isAttachedToWindow) return@post
+            view.requestFocus()
+            view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
         }
     }
 

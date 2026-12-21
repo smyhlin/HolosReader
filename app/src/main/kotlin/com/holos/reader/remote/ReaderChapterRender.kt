@@ -32,7 +32,7 @@ internal fun resolveOfflineAdaptivePlanForTransport(
 ): ReaderAdaptivePlan? {
     if (flashSr != null) return adaptivePlan
     if (liveTransportPolicy != LiveTransportPolicy.DATA_SAVER ||
-        networkCost != NetworkCost.METERED ||
+        networkCost == NetworkCost.UNMETERED_WIFI ||
         !deviceHasOpusDecoder
     ) {
         return adaptivePlan
@@ -122,7 +122,7 @@ internal enum class ReaderSaveStage { DISCOVER, PREPARE, SUBMIT, POLL, WAV, INDE
 internal enum class ReaderSaveOutcome { START, READY, CANCELLED, FAILED }
 
 internal enum class ReaderSaveProblem {
-    NOT_ADVERTISED, EMPTY, BLOCK_LIMIT, SEGMENT_LIMIT, BYTE_LIMIT, CONSENT, TIMED_OUT,
+    NOT_ADVERTISED, EMPTY, BLOCK_LIMIT, SEGMENT_LIMIT, BYTE_LIMIT, CONSENT, SETTINGS_CHANGED, TIMED_OUT,
     JOB_STOPPED, JOB_LOST, INVALID_ARTIFACT, STORAGE, API, INVALID_CHAPTER,
 }
 
@@ -174,7 +174,7 @@ internal class ReaderChapterJob(
         flashSr?.verify(capabilities, offline = true)
         verifyOfflineNarrationControl(capabilities, offline, adaptivePlan, flashSr, narrationControl)
         if (emotionPacing != null && (!emotionPacing.paragraphPacing || capabilities.emotion != emotionPacing))
-            throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
+            throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, errorCode = "emotion_recipe_changed")
         val effectivePlan = flashSr?.combinedPlan ?: adaptivePlan
         val offlineCatalogVoices = effectivePlan?.catalog(capabilities, flashSr != null)?.offline
         val defaultOfflineVoice = if (flashSr != null) capabilities.flashSrOfflineVoice else offline.voice
@@ -751,12 +751,12 @@ internal class ReaderChapterCache(
         onValidated()
         val target = File(directory, "$prefix$generation.wav")
         val lease = OfflineStorageManager.acquireWrite(target) ?: error("Audio cache is in use")
+        var published = false
         lease.use {
             val targetIndex = OfflineAudioCache.indexFileFor(target)
             val targetSidecar = OfflineAudioCache.timingSidecarFileFor(target)
             val targetReady = OfflineAudioCache.readyFileFor(target)
             check(!target.exists() && !targetIndex.exists() && !targetReady.exists())
-            var published = false
             try {
                 checkActive()
                 check(stagedWav.renameTo(target))
@@ -795,6 +795,23 @@ internal class ReaderChapterCache(
                     targetIndex.delete()
                     target.delete()
                 }
+            }
+        }
+        if (published) {
+            // Retire older equivalent copies only after commit succeeds, skipping leased files (#788).
+            val expectedProfile = if (adaptivePlan == null && flashSr == null) {
+                Triple(job.offline.voice.voice, job.offline.voice.recipe, job.offline.voice.sampleRate.toString())
+            } else {
+                Triple("", "", "")
+            }
+            runCatching {
+                OfflineStorageManager.retireEquivalentServerDuplicates(
+                    publishedWav = target,
+                    prefix = prefix,
+                    expectedProfile = expectedProfile,
+                    validated = validated,
+                    ids = ids,
+                )
             }
         }
         return target
@@ -863,6 +880,9 @@ internal class ReaderChapterRender(
                     throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED)
                 }
             }
+            // R667: Validate the approved offline recipe/voice/rate before substituting any mixed Opus transport.
+            cache.flashSr?.verify(capabilities, offline = true)
+            cache.adaptivePlan?.verify(capabilities, offline = true)
             val cost = isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
                 ?: networkCost()
             val effectivePlan = resolveOfflineAdaptivePlanForTransport(
@@ -903,11 +923,17 @@ internal class ReaderChapterRender(
             val serverSupportsOpus = offlineSupportsOggOpus(
                 capabilities, offline, effectiveCache.adaptivePlan, effectiveCache.flashSr,
             )
+            val finalCost = if (contextualStress != null) {
+                isMeteredNetwork?.let { if (it()) NetworkCost.METERED else NetworkCost.UNMETERED_WIFI }
+                    ?: networkCost()
+            } else {
+                cost
+            }
             val formatDecision = ReaderOpusNegotiator.chooseLiveFormat(
                 policy = transportPolicy(),
                 serverSupportsOpus = serverSupportsOpus,
                 deviceHasOpusDecoder = deviceHasOpusDecoder(),
-                networkCost = cost,
+                networkCost = finalCost,
             )
             val audioFormat = when (formatDecision) {
                 is LiveFormatDecision.Selected -> formatDecision.format

@@ -149,18 +149,21 @@ internal object OpdsJsonCatalog {
         val metadata = publication.obj("metadata") ?: return null
         val title = localized(metadata["title"])?.takeIf(String::isNotBlank) ?: return null
         val links = publication.objects("links")
-        val directEpubPairs = links.filter { link ->
+        val directEpubLinks = links.filter { link ->
             link.mime() in setOf("application/epub+zip", "application/x-epub+zip") &&
                 link["templated"] != true && downloads.any { link.rel(it) } &&
                 link.obj("properties")?.containsKey("indirectAcquisition") != true &&
                 link.obj("properties")?.containsKey("price") != true
         }.sortedByDescending { it.rel("http://opds-spec.org/acquisition/open-access") }
             .mapNotNull { link ->
-                link.href(source)?.let { href -> href to localized(link["title"])?.takeIf(String::isNotBlank) }
+                link.href(source)?.let { href ->
+                    Triple(href, localized(link["title"])?.takeIf(String::isNotBlank), parsePositiveByteCount(link["size"]))
+                }
             }.distinctBy { it.first }
-        val directEpubs = directEpubPairs.map { it.first }
+        val directEpubs = directEpubLinks.map { it.first }
         val epub = directEpubs.firstOrNull()
-        val acquisitionTitle = directEpubPairs.firstOrNull()?.second
+        val acquisitionTitle = directEpubLinks.firstOrNull()?.second
+        val epubLength = directEpubLinks.firstOrNull()?.third
         val catalog = links.firstNotNullOfOrNull { link ->
             if (link.mime() !in catalogs || link["templated"] == true ||
                 (!link.rel("alternate") && !link.rel("self") && !link.rel("subsection"))
@@ -214,6 +217,7 @@ internal object OpdsJsonCatalog {
             id = identifier,
             language = language,
             updated = updated,
+            epubLength = epubLength,
             acquisitionTitle = acquisitionTitle,
             fullCover = fullCover,
         )
@@ -274,11 +278,38 @@ internal object OpdsJsonCatalog {
         else -> false
     }
 
+    private fun parsePositiveByteCount(raw: Any?): Long? = when (raw) {
+        is BigDecimal -> try {
+            val stripped = raw.stripTrailingZeros()
+            if (stripped.scale() > 0) null else stripped.longValueExact().takeIf { it > 0L }
+        } catch (_: ArithmeticException) {
+            null
+        }
+        is Long -> raw.takeIf { it > 0L }
+        is Int -> raw.toLong().takeIf { it > 0L }
+        is Short -> raw.toLong().takeIf { it > 0L }
+        is Byte -> raw.toLong().takeIf { it > 0L }
+        else -> null
+    }
+
+    /** R864: Match full locale tag case-insensitively first (e.g. uk-UA), then language, then en, then first non-blank. */
     private fun localized(value: Any?): String? = when (value) {
         is String -> value.trim()
         is Map<*, *> -> {
-            val language = Locale.getDefault().language
-            (value[language] as? String ?: value["en"] as? String ?: value.values.filterIsInstance<String>().firstOrNull())?.trim()
+            val locale = Locale.getDefault()
+            val fullTag = locale.toLanguageTag().replace('_', '-').lowercase(Locale.ROOT)
+            val language = locale.language.lowercase(Locale.ROOT)
+            val entries = value.entries.mapNotNull { (k, v) ->
+                val key = (k as? String)?.trim()?.replace('_', '-')?.lowercase(Locale.ROOT) ?: return@mapNotNull null
+                val text = (v as? String)?.trim()?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                key to text
+            }
+            entries.firstOrNull { it.first == fullTag }?.second
+                ?: entries.firstOrNull { it.first == language }?.second
+                ?: entries.firstOrNull { it.first.startsWith("$language-") }?.second
+                ?: entries.firstOrNull { it.first == "en" }?.second
+                ?: entries.firstOrNull { it.first.startsWith("en-") }?.second
+                ?: entries.firstOrNull()?.second
         }
         else -> null
     }

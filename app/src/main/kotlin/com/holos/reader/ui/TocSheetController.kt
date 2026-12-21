@@ -82,7 +82,7 @@ class TocSheetController(
             syncEnabled: Boolean,
             excerpt: String,
         ): String {
-            val preview = excerpt.trim().take(80)
+            val preview = com.holos.reader.epub.PublicationLocatorResolver.safePrefix(excerpt.trim(), 80, expandForward = true)
             val scope = if (syncEnabled) {
                 if (english) {
                     "Reading Sync is enabled. Removing this unplaced bookmark will also remove it from your other synced devices."
@@ -132,6 +132,7 @@ class TocSheetController(
     private var activeTab: Int = TAB_CONTENTS
     private var tocRows: List<RowItem> = emptyList()
     private var bookmarks: List<BookmarkRecord> = emptyList()
+    private var oversizedBookmarkIds: Set<Long> = emptySet()
     private var pageList: List<PrintPageEntry> = emptyList()
     private var filteredPageList: List<PrintPageEntry> = emptyList()
     private var landmarks: List<LandmarkEntry> = emptyList()
@@ -200,6 +201,9 @@ class TocSheetController(
             }
             val left = row.findViewWithTag<TextView>("left")
             val right = row.findViewWithTag<TextView>("right")
+            right.maxLines = 1
+            right.ellipsize = TextUtils.TruncateAt.END
+            right.gravity = Gravity.START
             val deleteBtn = row.findViewWithTag<ImageView>("delete_btn")
             deleteBtn.visibility = View.GONE
             deleteBtn.setOnClickListener(null)
@@ -255,14 +259,26 @@ class TocSheetController(
                     val bm = bookmarks[position]
                     left.text = bm.excerpt
                     val unplaced = isUnplacedBookmark(bm)
+                    val oversized = bm.id in oversizedBookmarkIds
                     left.setTextColor(if (unplaced) p.secondaryText else p.primaryText)
                     left.setTypeface(null, Typeface.NORMAL)
-                    right.text = if (unplaced) {
-                        tr("Не розміщено", "Unplaced")
-                    } else {
-                        tr("Розд. ${bm.chapterIndex + 1}", "Ch. ${bm.chapterIndex + 1}")
+                    val statusLabel = when {
+                        unplaced && oversized -> tr(
+                            "Не розміщено · Локально\n(задовга для синхронізації)",
+                            "Unplaced · Local only\n(too large to sync)",
+                        )
+                        unplaced -> tr("Не розміщено", "Unplaced")
+                        oversized -> tr(
+                            "Розд. ${bm.chapterIndex + 1} · Локально\n(задовга для синхронізації)",
+                            "Ch. ${bm.chapterIndex + 1} · Local only\n(too large to sync)",
+                        )
+                        else -> tr("Розд. ${bm.chapterIndex + 1}", "Ch. ${bm.chapterIndex + 1}")
                     }
-                    right.setTextColor(if (unplaced) p.mutedText else p.secondaryText)
+                    right.maxLines = if (oversized) 2 else 1
+                    right.gravity = if (oversized) Gravity.END else Gravity.START
+                    right.text = statusLabel
+                    right.setTextColor(if (unplaced || oversized) p.mutedText else p.secondaryText)
+                    val a11yStatus = statusLabel.replace('\n', ' ')
                     if (unplaced && onDeleteBookmark != null) {
                         deleteBtn.visibility = View.VISIBLE
                         deleteBtn.setColorFilter(p.secondaryText)
@@ -280,7 +296,9 @@ class TocSheetController(
                             hide()
                             onSelectBookmark(bm)
                         }
-                        row.contentDescription = "${bm.excerpt}, ${tr("Не розміщено", "Unplaced")}"
+                        row.contentDescription = "${bm.excerpt}, $a11yStatus"
+                    } else if (oversized) {
+                        row.contentDescription = "${bm.excerpt}, $a11yStatus"
                     } else {
                         row.contentDescription = null
                     }
@@ -779,6 +797,12 @@ class TocSheetController(
     fun refreshBookmarks() {
         val b = book ?: return
         bookmarks = db.listBookmarks(b.id)
+        oversizedBookmarkIds = runCatching {
+            val activeScope = ReaderSyncCoordinator.verifiedDestination(activity)?.scope
+            com.holos.reader.epub.SyncLocalStore.getOversizedBookmarkIdsForBook(
+                db.readableDatabase, b.id, activeScope,
+            )
+        }.getOrDefault(emptySet())
         if (activeTab == TAB_BOOKMARKS) {
             listView.isEnabled = true
             adapter.notifyDataSetChanged()

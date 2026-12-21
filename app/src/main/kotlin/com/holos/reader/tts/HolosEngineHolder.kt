@@ -414,11 +414,7 @@ object HolosEngineHolder {
         val wantAccel = prefs.onnxAccelerator
         val wantModel = modelOverride ?: prefs.selectedTtsModelId
         val probedReport = if (wantAccel == EP_AUTO) loadValidProbeReport(appCtx, wantModel, wantThreads) else null
-        val bestOnnxEp = probedReport?.entries
-            ?.filter { it.epKey != EP_LITERT && it.status == AccelBackendStatus.SUPPORTED }
-            ?.minByOrNull { it.rtf }
-            ?.epKey
-        val resolvedAccel = if (wantAccel == EP_AUTO && bestOnnxEp != null) bestOnnxEp else wantAccel
+        val resolvedAccel = resolveAutoAccelerator(wantAccel, probedReport)
         val useLiteRt = wantAccel == EP_LITERT && LiteRtBundle.canSelect(appCtx, prefs, wantModel)
         val effectiveModel = if (useLiteRt || HolosModelManager.isModelReady(appCtx, wantModel)) wantModel
         else if (modelOverride != null) return null
@@ -475,13 +471,8 @@ object HolosEngineHolder {
                     }
                 }
             }
-            val candidates: List<String> = when (resolvedAccel) {
-                EP_NNAPI -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
-                EP_XNNPACK -> listOf(EP_XNNPACK, EP_CPU)
-                EP_CPU -> listOf(EP_CPU)
-                EP_AUTO -> listOf(EP_XNNPACK, EP_CPU)
-                else -> listOf(EP_XNNPACK, EP_CPU)
-            }
+            val candidates: List<String> = candidateOrderFor(resolvedAccel)
+            val attemptedPrimary = if (resolvedAccel == EP_QNN) EP_QNN else candidates.firstOrNull()
             for (ep in candidates) {
                 val created = traceTts(TtsTraceStage.ENGINE_INIT) {
                     tryCreateEngine(effectiveModel, bundleDir, wantThreads, ep)
@@ -494,25 +485,16 @@ object HolosEngineHolder {
                         loadedAccelPref = wantAccel
                         loadedRequestedModel = wantModel
                     }
-                    val autoSuffix = if (wantAccel == EP_AUTO) " · Auto" else ""
-                    activeAccelerator = when {
-                        wantAccel == EP_LITERT -> "$ep (LiteRT fallback)"
-                        wantAccel == EP_QNN -> "$ep (QNN fallback)"
-                        ep == EP_NNAPI -> "NNAPI$autoSuffix"
-                        ep == EP_XNNPACK && wantAccel == EP_NNAPI -> "XNNPACK (NNAPI fallback)"
-                        ep == EP_XNNPACK -> "XNNPACK (SIMD)$autoSuffix"
-                        wantAccel == EP_NNAPI -> "CPU (NNAPI fallback)"
-                        wantAccel == EP_XNNPACK -> "CPU (XNNPACK fallback)"
-                        else -> "CPU ($wantThreads th)$autoSuffix"
-                    }
-                    lastFallbackNotice = when {
-                        wantAccel == EP_LITERT -> "LiteRT → $ep"
-                        wantAccel == EP_QNN -> "QNN → $ep"
-                        wantAccel == EP_NNAPI && ep != EP_NNAPI -> "NNAPI → $ep"
-                        wantAccel == EP_XNNPACK && ep != EP_XNNPACK -> "XNNPACK → $ep"
-                        else -> null
-                    }
-                    Log.i(TAG, "Loaded HolosOnnx with EP=$activeAccelerator (pref=$wantAccel, threads=$wantThreads)")
+                    val (label, fallbackNotice) = describeEffectiveAccelerator(
+                        wantAccel = wantAccel,
+                        resolvedAccel = resolvedAccel,
+                        effectiveEp = ep,
+                        threads = wantThreads,
+                        attemptedPrimary = attemptedPrimary,
+                    )
+                    activeAccelerator = label
+                    lastFallbackNotice = fallbackNotice
+                    Log.i(TAG, "Loaded HolosOnnx with EP=$activeAccelerator (pref=$wantAccel, resolved=$resolvedAccel, threads=$wantThreads)")
                     return@acquire created
                 }
             }
@@ -590,10 +572,56 @@ object HolosEngineHolder {
         return "${modelId.id}|${Build.MODEL}|sdk${Build.VERSION.SDK_INT}|th$threads|lrt$liteRtInstalled|qnn${QnnRuntime.available}"
     }
 
+    internal fun resolveAutoAccelerator(wantAccel: String, probedReport: AccelProbeReport?): String {
+        if (wantAccel != EP_AUTO) return wantAccel
+        return AccelerationCapability.pickBestAutoOnnxBackend(probedReport)?.epKey ?: wantAccel
+    }
+
+    internal fun candidateOrderFor(resolvedAccel: String): List<String> = when (resolvedAccel) {
+        EP_NNAPI -> listOf(EP_NNAPI, EP_XNNPACK, EP_CPU)
+        EP_XNNPACK -> listOf(EP_XNNPACK, EP_CPU)
+        EP_CPU -> listOf(EP_CPU)
+        EP_AUTO -> listOf(EP_XNNPACK, EP_CPU)
+        else -> listOf(EP_XNNPACK, EP_CPU)
+    }
+
+    internal fun describeEffectiveAccelerator(
+        wantAccel: String,
+        resolvedAccel: String,
+        effectiveEp: String,
+        threads: Int,
+        attemptedPrimary: String? = if (resolvedAccel == EP_QNN) EP_QNN else candidateOrderFor(resolvedAccel).firstOrNull(),
+    ): Pair<String, String?> {
+        val autoSuffix = if (wantAccel == EP_AUTO) " · Auto" else ""
+        val fallbackSource = when {
+            wantAccel == EP_LITERT -> EP_LITERT
+            resolvedAccel == EP_QNN && effectiveEp != EP_QNN -> EP_QNN
+            attemptedPrimary == EP_NNAPI && effectiveEp != EP_NNAPI -> EP_NNAPI
+            attemptedPrimary == EP_XNNPACK && effectiveEp != EP_XNNPACK -> EP_XNNPACK
+            else -> null
+        }
+        val label = when {
+            fallbackSource == EP_LITERT -> "$effectiveEp (LiteRT fallback)"
+            fallbackSource != null -> "${if (effectiveEp == EP_CPU) "CPU" else effectiveEp} ($fallbackSource fallback)$autoSuffix"
+            effectiveEp == EP_NNAPI -> "NNAPI$autoSuffix"
+            effectiveEp == EP_XNNPACK -> "XNNPACK (SIMD)$autoSuffix"
+            else -> "CPU ($threads th)$autoSuffix"
+        }
+        val notice = fallbackSource?.let { "$it → $effectiveEp" }
+        return label to notice
+    }
+
+    internal fun filterLoadedProbeReport(report: AccelProbeReport?, expectedFingerprint: String): AccelProbeReport? {
+        if (report == null) return null
+        if (report.fingerprint != expectedFingerprint) return null
+        if (report.isLegacySupertonicPlaceholder()) return null
+        return report
+    }
+
     internal fun loadValidProbeReport(context: Context, modelId: TtsModelId, threads: Int): AccelProbeReport? {
         val report = AccelProbeReport.fromJson(ReaderPreferences(context.applicationContext).accelProbeReportJson)
             ?: return null
-        return report.takeIf { it.fingerprint == probeFingerprint(context, modelId, threads) }
+        return filterLoadedProbeReport(report, probeFingerprint(context, modelId, threads))
     }
 
     internal fun runAccelerationProbe(
@@ -682,13 +710,15 @@ object HolosEngineHolder {
                     reasonEn = "Failed to initialize ONNX CPU.",
                 )
             }
+        } else if (onnxReady && effectiveModel == TtsModelId.SUPERTONIC_3) {
+            entries += AccelerationCapability.untestedSupertonicEntry(EP_CPU, "CPU ($threads th)")
         } else {
             entries += AccelBackendBenchmark(
                 epKey = EP_CPU,
                 detailLabel = "CPU ($threads th)",
-                status = if (onnxReady) AccelBackendStatus.SUPPORTED else AccelBackendStatus.UNSUPPORTED,
-                reasonUk = if (onnxReady) "" else "Спочатку завантажте локальну ONNX модель.",
-                reasonEn = if (onnxReady) "" else "Download a local ONNX model first.",
+                status = AccelBackendStatus.UNSUPPORTED,
+                reasonUk = "Спочатку завантажте локальну ONNX модель.",
+                reasonEn = "Download a local ONNX model first.",
             )
         }
 
@@ -718,6 +748,8 @@ object HolosEngineHolder {
                     reasonEn = "XNNPACK is unavailable for this model — falling back to CPU.",
                 )
             }
+        } else if (onnxReady && effectiveModel == TtsModelId.SUPERTONIC_3) {
+            entries += AccelerationCapability.untestedSupertonicEntry(EP_XNNPACK, "XNNPACK (NEON SIMD)")
         } else {
             entries += AccelBackendBenchmark(
                 epKey = EP_XNNPACK,
@@ -754,6 +786,8 @@ object HolosEngineHolder {
                     reasonEn = "NNAPI cannot execute this model on this device — falling back to CPU.",
                 )
             }
+        } else if (onnxReady && effectiveModel == TtsModelId.SUPERTONIC_3) {
+            entries += AccelerationCapability.untestedSupertonicEntry(EP_NNAPI, "NNAPI")
         } else {
             entries += AccelBackendBenchmark(
                 epKey = EP_NNAPI,
@@ -792,7 +826,7 @@ object HolosEngineHolder {
                 reasonUk = uk,
                 reasonEn = en,
             )
-        } else if (!onnxReady || effectiveModel == TtsModelId.SUPERTONIC_3) {
+        } else if (!onnxReady) {
             entries += AccelBackendBenchmark(
                 epKey = EP_QNN,
                 detailLabel = "Qualcomm QNN",
@@ -800,6 +834,8 @@ object HolosEngineHolder {
                 reasonUk = "Потрібна локальна ONNX модель HolosTTS.",
                 reasonEn = "Requires a local HolosTTS ONNX model.",
             )
+        } else if (effectiveModel == TtsModelId.SUPERTONIC_3) {
+            entries += AccelerationCapability.untestedSupertonicEntry(EP_QNN, "Qualcomm QNN")
         } else {
             val qnnCandidates = ArrayList<AccelBackendBenchmark>()
             val failedBackends = ArrayList<String>()
@@ -896,23 +932,17 @@ object HolosEngineHolder {
             }
         }
 
-        val winner = AccelerationCapability.pickBestBackend(entries)
-            ?: entries.firstOrNull { it.epKey == EP_CPU }
-            ?: AccelBackendBenchmark(EP_CPU, "CPU ($threads th)", AccelBackendStatus.SUPPORTED)
-
-        val report = AccelProbeReport(
+        val report = AccelerationCapability.buildProbeReport(
             fingerprint = probeFingerprint(appCtx, effectiveModel, threads),
             timestampMs = System.currentTimeMillis(),
             socSummary = qnnProbe.socSummary,
-            recommendedEp = winner.epKey,
-            recommendedLabel = winner.detailLabel,
             entries = entries,
         )
         prefs.accelProbeReportJson = report.toJson()
-        if (prefs.onnxAccelerator == EP_AUTO) {
+        if (prefs.onnxAccelerator == EP_AUTO && report.entries.any { it.isMeasured }) {
             resetEngine()
         }
-        Log.i(TAG, "PROBE_COMPLETE winner=${report.recommendedEp} (${report.recommendedLabel}) json=${report.toJson()}")
+        Log.i(TAG, "PROBE_COMPLETE winner=${report.recommendedEp.ifBlank { "none" }} (${report.recommendedLabel.ifBlank { "unmeasured" }}) json=${report.toJson()}")
         return report
     }
 

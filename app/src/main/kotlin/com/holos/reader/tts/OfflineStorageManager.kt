@@ -1,6 +1,7 @@
 package com.holos.reader.tts
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -15,6 +16,9 @@ object OfflineStorageManager {
     private val REMOTE_STAGING_DIR_PREFIXES = listOf(".reader-audio-", ".reader-emotion-")
 
     private val lock = Any()
+    private val storageMutationGen = AtomicLong(0L)
+
+    fun mutationGeneration(): Long = storageMutationGen.get()
     private val readers = HashMap<String, Int>()
     private val writers = HashSet<String>()
     private val activeStagingDirs = HashSet<String>()
@@ -75,6 +79,9 @@ object OfflineStorageManager {
                     failed++
                 }
             }
+        }
+        if (deleted > 0) {
+            storageMutationGen.incrementAndGet()
         }
         return DeletionResult(freed, deleted, skipped, failed)
     }
@@ -139,6 +146,151 @@ object OfflineStorageManager {
         val failedFiles: Int,
     )
 
+    internal data class ServerEquivalenceKey(
+        val bookId: String,
+        val chapterIndex: Int,
+        val prefixHex: String,
+        val offlineVoice: String,
+        val offlineRecipe: String,
+        val offlineSampleRate: String,
+        val sampleRate: Int,
+        val totalSamples: Long,
+        val entriesDigest: String,
+    )
+
+    internal fun readReadyProfileTriple(readyFile: File): Triple<String, String, String> = runCatching {
+        val map = HashMap<String, String>()
+        for (line in readyFile.readLines(Charsets.UTF_8)) {
+            val eq = line.indexOf('=')
+            if (eq > 0) map[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
+        }
+        Triple(
+            map["offlineVoice"]?.trim().orEmpty(),
+            map["offlineRecipe"]?.trim().orEmpty(),
+            map["offlineSampleRate"]?.trim().orEmpty(),
+        )
+    }.getOrDefault(Triple("", "", ""))
+
+    private fun serverEquivalenceKey(
+        group: GenerationGroup,
+        validated: OfflineAudioCache.ValidatedChapter,
+    ): ServerEquivalenceKey? {
+        if (group.recipeHex.length != 80 && group.recipeHex.length != 72) return null
+        val (voice, recipe, rate) = readReadyProfileTriple(OfflineAudioCache.readyFileFor(group.wavFile))
+        val entriesDigest = validated.entries.joinToString(";") { "${it.blockIndex}:${it.startSample}:${it.speechSamples}" }
+        return ServerEquivalenceKey(
+            bookId = group.bookId,
+            chapterIndex = group.chapterIndex,
+            prefixHex = group.recipeHex.substring(0, 40),
+            offlineVoice = voice,
+            offlineRecipe = recipe,
+            offlineSampleRate = rate,
+            sampleRate = validated.sampleRate,
+            totalSamples = validated.totalSamples,
+            entriesDigest = entriesDigest,
+        )
+    }
+
+    private fun findSupersededServerDuplicates(
+        groups: List<GenerationGroup>,
+        validatedByWav: Map<String, OfflineAudioCache.ValidatedChapter>,
+    ): Set<String> {
+        val byKey = LinkedHashMap<ServerEquivalenceKey, MutableList<GenerationGroup>>()
+        for (g in groups) {
+            if (!g.isValid || !g.isCurrentRecipe) continue
+            val validated = validatedByWav[g.wavFile.absolutePath] ?: continue
+            val key = serverEquivalenceKey(g, validated) ?: continue
+            byKey.getOrPut(key) { ArrayList(2) }.add(g)
+        }
+        val superseded = HashSet<String>()
+        for (candidates in byKey.values) {
+            if (candidates.size < 2) continue
+            val ordered = candidates.sortedWith(
+                compareByDescending<GenerationGroup> { it.lastModified }
+                    .thenByDescending { it.wavFile.name },
+            )
+            var hasSidecarWinner = OfflineAudioCache.timingSidecarFileFor(ordered.first().wavFile).isFile
+            for (older in ordered.drop(1)) {
+                val olderHasSidecar = OfflineAudioCache.timingSidecarFileFor(older.wavFile).isFile
+                if (!olderHasSidecar || hasSidecarWinner) {
+                    superseded.add(older.wavFile.absolutePath)
+                } else {
+                    hasSidecarWinner = true
+                }
+            }
+        }
+        return superseded
+    }
+
+    /**
+     * Retires older equivalent server-saved generations sharing the same [prefix], recorded single-voice
+     * profile triple, validated sample layout, and sidecar coverage after a new generation commits (#788).
+     * Active leased copies are skipped cleanly and remain reclaimable by [pruneStale] once released.
+     */
+    internal fun retireEquivalentServerDuplicates(
+        publishedWav: File,
+        prefix: String,
+        expectedProfile: Triple<String, String, String>,
+        validated: OfflineAudioCache.ValidatedChapter,
+        ids: List<Int>,
+    ): DeletionResult {
+        val parent = publishedWav.parentFile ?: return DeletionResult(0L, 0, 0, 0)
+        val newHasSidecar = OfflineAudioCache.timingSidecarFileFor(publishedWav).isFile
+        val expectedEntriesDigest = validated.entries.joinToString(";") { "${it.blockIndex}:${it.startSample}:${it.speechSamples}" }
+        val siblings = parent.listFiles().orEmpty().filter { f ->
+            f.isFile &&
+                f.name.length == prefix.length + 40 + ".wav.ready".length &&
+                f.name.startsWith(prefix) &&
+                f.name.endsWith(".wav.ready") &&
+                f.name.substring(prefix.length, prefix.length + 40).all { it in "0123456789abcdefABCDEF" }
+        }
+        var freed = 0L
+        var deleted = 0
+        var skipped = 0
+        var failed = 0
+        for (marker in siblings) {
+            val oldWav = File(parent, marker.name.removeSuffix(".ready"))
+            if (oldWav.absolutePath == publishedWav.absolutePath) continue
+            val lease = acquireWrite(oldWav)
+            if (lease == null) {
+                skipped += listOfNotNull(
+                    oldWav.takeIf { it.isFile },
+                    OfflineAudioCache.indexFileFor(oldWav).takeIf { it.isFile },
+                    marker.takeIf { it.isFile },
+                    OfflineAudioCache.timingSidecarFileFor(oldWav).takeIf { it.isFile },
+                ).size
+                continue
+            }
+            lease.use {
+                val oldValidated = OfflineAudioCache.validate(oldWav, ids) ?: return@use
+                if (readReadyProfileTriple(marker) != expectedProfile) return@use
+                if (oldValidated.sampleRate != validated.sampleRate ||
+                    oldValidated.totalSamples != validated.totalSamples
+                ) return@use
+                val oldEntriesDigest = oldValidated.entries.joinToString(";") { "${it.blockIndex}:${it.startSample}:${it.speechSamples}" }
+                if (oldEntriesDigest != expectedEntriesDigest) return@use
+                val oldSidecar = OfflineAudioCache.timingSidecarFileFor(oldWav)
+                if (oldSidecar.isFile && !newHasSidecar) return@use
+                val files = listOfNotNull(
+                    oldWav.takeIf { it.isFile },
+                    OfflineAudioCache.indexFileFor(oldWav).takeIf { it.isFile },
+                    marker.takeIf { it.isFile },
+                    oldSidecar.takeIf { it.isFile },
+                )
+                for (f in files) {
+                    val len = f.length()
+                    if (f.delete()) {
+                        freed += len
+                        deleted++
+                    } else {
+                        failed++
+                    }
+                }
+            }
+        }
+        return DeletionResult(freed, deleted, skipped, failed)
+    }
+
     internal fun isCurrentGeneration(
         recipeHex: String,
         validated: OfflineAudioCache.ValidatedChapter?,
@@ -186,6 +338,7 @@ object OfflineStorageManager {
         }
 
         val byBook = LinkedHashMap<String, MutableList<GenerationGroup>>()
+        val validatedByWav = HashMap<String, OfflineAudioCache.ValidatedChapter>()
         for ((wavPath, files) in grouped) {
             val wavFile = File(wavPath)
             val m = CACHE_FILE_RE.matchEntire(wavFile.name) ?: continue
@@ -193,6 +346,7 @@ object OfflineStorageManager {
             val chIdx = m.groupValues[2].toIntOrNull() ?: -1
             val recipeHex = m.groupValues[3].lowercase()
             val validated = OfflineAudioCache.validate(wavFile)
+            if (validated != null) validatedByWav[wavFile.absolutePath] = validated
             val valid = validated != null
             val isCurrent = isCurrentGeneration(recipeHex, validated, currentRecipeHex, currentRecipe)
             val bytes = files.sumOf { it.length() }
@@ -210,6 +364,17 @@ object OfflineStorageManager {
                     lastModified = mtime,
                 )
             )
+        }
+
+        val supersededPaths = findSupersededServerDuplicates(byBook.values.flatten(), validatedByWav)
+        if (supersededPaths.isNotEmpty()) {
+            for (list in byBook.values) {
+                for (i in list.indices) {
+                    if (list[i].wavFile.absolutePath in supersededPaths) {
+                        list[i] = list[i].copy(isCurrentRecipe = false)
+                    }
+                }
+            }
         }
 
         if (orphans.isNotEmpty()) {
@@ -348,8 +513,21 @@ object OfflineStorageManager {
                 }
                 if (preserveNewlyValid) {
                     val fresh = OfflineAudioCache.validate(g.wavFile)
-                    if (fresh != null && (g.isCurrentRecipe || isCurrentGeneration(g.recipeHex, fresh, currentRecipeHex, currentRecipe))) {
-                        return@synchronized
+                    if (fresh != null) {
+                        val stillCurrent = if (isServerSavedGeneration(g.recipeHex)) {
+                            val parent = g.wavFile.parentFile
+                            if (parent != null) {
+                                scan(listOf(parent), currentRecipeHex, currentRecipe)
+                                    .flatMap { it.generations }
+                                    .firstOrNull { it.wavFile.absolutePath == g.wavFile.absolutePath }
+                                    ?.isCurrentRecipe == true
+                            } else {
+                                g.isCurrentRecipe
+                            }
+                        } else {
+                            g.isCurrentRecipe || isCurrentGeneration(g.recipeHex, fresh, currentRecipeHex, currentRecipe)
+                        }
+                        if (stillCurrent) return@synchronized
                     }
                 }
                 for (f in g.files) {

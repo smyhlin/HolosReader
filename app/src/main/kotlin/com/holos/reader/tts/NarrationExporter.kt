@@ -173,7 +173,8 @@ object NarrationExporter {
             val deleted = runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
             if (deleted) return true
             return runCatching {
-                resolver.openOutputStream(uri, "wt")?.use { /* truncate to 0 bytes */ }
+                val stream = resolver.openOutputStream(uri, "wt") ?: return@runCatching false
+                stream.use { /* truncate to 0 bytes */ }
                 true
             }.getOrDefault(false)
         }
@@ -323,6 +324,10 @@ object NarrationExporter {
 
             // 4. Package M4B metadata & chapter marks (`ftyp` M4B, `chpl`, `meta/ilst`).
             onProgress(Progress(request.chapters.size, request.chapters.size, request.bookTitle, Progress.Phase.PACKAGING))
+            if (cancelled.get()) {
+                val cleaned = destination.cleanupIncomplete()
+                return ExportResult.Cancelled(encoded.boundaries.size, request.chapters.size, cleaned)
+            }
             val profileTag = request.profile.profileTag()
             val voicesTag = request.profile.effectiveVoicesTag()
             val totalDurationMs = encoded.boundaries.lastOrNull()?.endMs ?: 0L
@@ -368,7 +373,12 @@ object NarrationExporter {
                     chapters = chapterMarks,
                     freeformTags = freeformTags,
                 ),
+                cancelled = cancelled,
             )
+            if (cancelled.get()) {
+                val cleaned = destination.cleanupIncomplete()
+                return ExportResult.Cancelled(encoded.boundaries.size, request.chapters.size, cleaned)
+            }
 
             // 5. Verify exact destination space before writing final M4B bytes.
             val finalSize = taggedM4b.length()
@@ -382,8 +392,16 @@ object NarrationExporter {
                 )
             }
 
+            if (cancelled.get()) {
+                val cleaned = destination.cleanupIncomplete()
+                return ExportResult.Cancelled(encoded.boundaries.size, request.chapters.size, cleaned)
+            }
             // 6. Stream staged M4B to SAF/file destination with per-chunk cancellation check.
             onProgress(Progress(request.chapters.size, request.chapters.size, request.bookTitle, Progress.Phase.WRITING))
+            if (cancelled.get()) {
+                val cleaned = destination.cleanupIncomplete()
+                return ExportResult.Cancelled(encoded.boundaries.size, request.chapters.size, cleaned)
+            }
             val outStream = try {
                 destination.openOutputStream().also { destinationOpened = true }
             } catch (e: IOException) {
@@ -480,10 +498,18 @@ object NarrationExporter {
     fun resolveOnDeviceProfile(context: Context, prefs: ReaderPreferences): ExportProfile {
         val snapshot = TtsPlaybackController.resolveOfflineSnapshot(context, prefs)
         val voices = LinkedHashMap<String, String>()
-        voices["narrator"] = snapshot.selectedVoice?.takeIf { it.isNotBlank() } ?: "default"
         if (snapshot.adaptiveVoicesEnabled) {
-            snapshot.systemVoice?.takeIf { it.isNotBlank() }?.let { voices["system"] = it }
-            snapshot.dialogueVoice?.takeIf { it.isNotBlank() }?.let { voices["dialogue"] = it }
+            val plan = AdaptiveVoicePlan.capture(context, prefs)
+            voices["narrator"] = plan.assignments[VoiceRole.NARRATOR]?.voice?.takeIf { it.isNotBlank() }
+                ?: snapshot.selectedVoice?.takeIf { it.isNotBlank() } ?: "default"
+            plan.assignments[VoiceRole.SYSTEM]?.voice?.takeIf { it.isNotBlank() }
+                ?.let { voices["system"] = it }
+                ?: snapshot.systemVoice?.takeIf { it.isNotBlank() }?.let { voices["system"] = it }
+            plan.assignments[VoiceRole.DIALOGUE]?.voice?.takeIf { it.isNotBlank() }
+                ?.let { voices["dialogue"] = it }
+                ?: snapshot.dialogueVoice?.takeIf { it.isNotBlank() }?.let { voices["dialogue"] = it }
+        } else {
+            voices["narrator"] = snapshot.selectedVoice?.takeIf { it.isNotBlank() } ?: "default"
         }
         val addons = ArrayList<String>()
         if (snapshot.flashSrActive) addons.add("flashsr")

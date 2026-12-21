@@ -63,8 +63,10 @@ object Mp3Id3Metadata {
         var comment: String? = null
         var coverBytes: ByteArray? = null
         var coverMime: String? = null
+        var coverIsFront = false
         val chaptersById = LinkedHashMap<String, ChapterMark>()
-        val ctocOrder = mutableListOf<String>()
+        val ctocsById = LinkedHashMap<String, CtocEntry>()
+        var rootCtocId: String? = null
         var id3TotalSize = 0L
 
         RandomAccessFile(file, "r").use { raf ->
@@ -76,11 +78,13 @@ object Mp3Id3Metadata {
                     val flags = hdr[5].toInt() and 0xFF
                     val tagSize = readSyncsafeInt(hdr, 6)
                     val hasFooter = (flags and 0x10) != 0
+                    val tagUnsync = (flags and 0x80) != 0
                     id3TotalSize = 10L + tagSize.toLong() + (if (hasFooter) 10L else 0L)
 
                     if (tagSize > 0 && tagSize <= MAX_ID3_TAG_BYTES && 10L + tagSize <= fileLen && (versionMajor == 3 || versionMajor == 4)) {
-                        val tagData = ByteArray(tagSize)
-                        raf.readFully(tagData)
+                        val rawTagData = ByteArray(tagSize)
+                        raf.readFully(rawTagData)
+                        val tagData = if (versionMajor == 3 && tagUnsync) deunsync(rawTagData, 0, rawTagData.size) else rawTagData
                         var pos = 0
                         // Skip extended header if present
                         if ((flags and 0x40) != 0 && tagData.size >= 4) {
@@ -96,49 +100,78 @@ object Mp3Id3Metadata {
                             val frameId = String(tagData, pos, 4, Charsets.ISO_8859_1)
                             val frameSize = if (versionMajor == 4) readSyncsafeInt(tagData, pos + 4) else readInt32(tagData, pos + 4)
                             if (frameSize <= 0 || pos + 10 + frameSize > tagData.size) break
+                            val formatFlags = tagData[pos + 9].toInt() and 0xFF
                             val frameStart = pos + 10
                             val frameEnd = frameStart + frameSize
+                            pos = frameEnd
+
+                            val payload: ByteArray
+                            val pStart: Int
+                            val pEnd: Int
+                            if (versionMajor == 4 && (formatFlags != 0 || tagUnsync)) {
+                                val normalized = normalizeId3v24FramePayload(tagData, frameStart, frameEnd, formatFlags, tagUnsync)
+                                    ?: continue
+                                payload = normalized
+                                pStart = 0
+                                pEnd = normalized.size
+                            } else {
+                                payload = tagData
+                                pStart = frameStart
+                                pEnd = frameEnd
+                            }
 
                             when (frameId) {
-                                "TIT2" -> title = decodeTextFrame(tagData, frameStart, frameEnd)
-                                "TPE1" -> artist = decodeTextFrame(tagData, frameStart, frameEnd)
-                                "TALB" -> album = decodeTextFrame(tagData, frameStart, frameEnd)
-                                "COMM" -> if (comment == null) comment = decodeCommFrame(tagData, frameStart, frameEnd)
-                                "APIC" -> if (coverBytes == null) {
-                                    decodeApicFrame(tagData, frameStart, frameEnd)?.let { (mime, bytes) ->
-                                        coverMime = mime
-                                        coverBytes = bytes
+                                "TIT2" -> title = decodeTextFrame(payload, pStart, pEnd, versionMajor)
+                                "TPE1" -> artist = decodeTextFrame(payload, pStart, pEnd, versionMajor)
+                                "TALB" -> album = decodeTextFrame(payload, pStart, pEnd, versionMajor)
+                                "COMM" -> if (comment == null) comment = decodeCommFrame(payload, pStart, pEnd)
+                                "APIC" -> {
+                                    decodeApicFrame(payload, pStart, pEnd)?.let { (picType, mime, bytes) ->
+                                        if (coverBytes == null || (!coverIsFront && picType == 3)) {
+                                            coverMime = mime
+                                            coverBytes = bytes
+                                            if (picType == 3) coverIsFront = true
+                                        }
                                     }
                                 }
                                 "CHAP" -> {
-                                    decodeChapFrame(tagData, frameStart, frameEnd, versionMajor)?.let { ch ->
+                                    decodeChapFrame(payload, pStart, pEnd, versionMajor)?.let { ch ->
                                         chaptersById[ch.elementId] = ch
                                     }
                                 }
                                 "CTOC" -> {
-                                    decodeCtocFrame(tagData, frameStart, frameEnd)?.let { ids ->
-                                        if (ctocOrder.isEmpty()) ctocOrder.addAll(ids)
+                                    decodeCtocFrame(payload, pStart, pEnd)?.let { ctoc ->
+                                        ctocsById[ctoc.elementId] = ctoc
+                                        if (ctoc.isTopLevel && rootCtocId == null) {
+                                            rootCtocId = ctoc.elementId
+                                        }
                                     }
                                 }
                             }
-                            pos = frameEnd
                         }
                     }
                 }
             }
 
-            val orderedChapters = if (ctocOrder.isNotEmpty()) {
+            val orderedChapters = if (rootCtocId != null) {
                 val out = mutableListOf<ChapterMark>()
-                val used = HashSet<String>()
-                for (id in ctocOrder) {
-                    chaptersById[id]?.let {
-                        out.add(it)
-                        used.add(id)
+                val usedChapters = HashSet<String>()
+                val visitedCtocs = HashSet<String>()
+                fun expandCtoc(ctocId: String) {
+                    if (!visitedCtocs.add(ctocId)) return
+                    val entry = ctocsById[ctocId] ?: return
+                    for (childId in entry.childIds) {
+                        val ch = chaptersById[childId]
+                        if (ch != null) {
+                            if (usedChapters.add(childId)) out.add(ch)
+                        } else if (ctocsById.containsKey(childId)) {
+                            expandCtoc(childId)
+                        }
                     }
                 }
-                for ((id, ch) in chaptersById) {
-                    if (id !in used) out.add(ch)
-                }
+                expandCtoc(rootCtocId!!)
+                val remaining = chaptersById.values.filter { it.elementId !in usedChapters }.sortedBy { it.startMs }
+                out.addAll(remaining)
                 out
             } else {
                 chaptersById.values.sortedBy { it.startMs }
@@ -163,6 +196,56 @@ object Mp3Id3Metadata {
         }
     }
 
+    private data class CtocEntry(
+        val elementId: String,
+        val isTopLevel: Boolean,
+        val childIds: List<String>,
+    )
+
+    private fun deunsync(data: ByteArray, start: Int, end: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream((end - start).coerceAtLeast(0))
+        var i = start
+        while (i < end) {
+            val b = data[i].toInt() and 0xFF
+            out.write(b)
+            if (b == 0xFF && i + 1 < end && (data[i + 1].toInt() and 0xFF) == 0x00) {
+                i += 2
+            } else {
+                i++
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun normalizeId3v24FramePayload(
+        data: ByteArray,
+        start: Int,
+        end: Int,
+        formatFlags: Int,
+        tagUnsync: Boolean,
+    ): ByteArray? {
+        // Skip unsupported compression (0x08) or encryption (0x04)
+        if ((formatFlags and 0x0C) != 0) return null
+        val hasGrouping = (formatFlags and 0x40) != 0
+        val hasUnsync = tagUnsync || (formatFlags and 0x02) != 0
+        val hasDataLen = (formatFlags and 0x01) != 0
+
+        val raw = if (hasUnsync) deunsync(data, start, end) else data.copyOfRange(start, end)
+        var offset = 0
+        if (hasGrouping) {
+            if (offset + 1 > raw.size) return null
+            offset += 1
+        }
+        if (hasDataLen) {
+            if (offset + 4 > raw.size) return null
+            val declaredLen = readSyncsafeInt(raw, offset)
+            offset += 4
+            if (declaredLen < 0 || raw.size - offset < declaredLen) return null
+            return raw.copyOfRange(offset, offset + declaredLen)
+        }
+        return if (offset == 0) raw else raw.copyOfRange(offset, raw.size)
+    }
+
     private fun decodeChapFrame(data: ByteArray, start: Int, end: Int, versionMajor: Int): ChapterMark? {
         val nulIdx = indexOfZero(data, start, end)
         if (nulIdx < 0) return null
@@ -178,10 +261,22 @@ object Mp3Id3Metadata {
             val subId = String(data, subPos, 4, Charsets.ISO_8859_1)
             val subSize = if (versionMajor == 4) readSyncsafeInt(data, subPos + 4) else readInt32(data, subPos + 4)
             if (subSize <= 0 || subPos + 10 + subSize > end) break
+            val subFlags = data[subPos + 9].toInt() and 0xFF
+            val subStart = subPos + 10
+            val subEnd = subStart + subSize
+            subPos = subEnd
             if (subId == "TIT2") {
-                chapterTitle = decodeTextFrame(data, subPos + 10, subPos + 10 + subSize)
+                val subPayload: ByteArray
+                val spStart: Int
+                val spEnd: Int
+                if (versionMajor == 4 && subFlags != 0) {
+                    val norm = normalizeId3v24FramePayload(data, subStart, subEnd, subFlags, false) ?: continue
+                    subPayload = norm; spStart = 0; spEnd = norm.size
+                } else {
+                    subPayload = data; spStart = subStart; spEnd = subEnd
+                }
+                chapterTitle = decodeTextFrame(subPayload, spStart, spEnd, versionMajor)
             }
-            subPos += 10 + subSize
         }
         return ChapterMark(
             elementId = elementId,
@@ -191,12 +286,12 @@ object Mp3Id3Metadata {
         )
     }
 
-    private fun decodeCtocFrame(data: ByteArray, start: Int, end: Int): List<String>? {
+    private fun decodeCtocFrame(data: ByteArray, start: Int, end: Int): CtocEntry? {
         val nulIdx = indexOfZero(data, start, end)
         if (nulIdx < 0 || nulIdx + 2 >= end) return null
+        val elementId = String(data, start, nulIdx - start, Charsets.ISO_8859_1)
         val flags = data[nulIdx + 1].toInt() and 0xFF
         val isTopLevel = (flags and 0x02) != 0
-        if (!isTopLevel) return null
         val count = data[nulIdx + 2].toInt() and 0xFF
         var pos = nulIdx + 3
         val ids = ArrayList<String>(count)
@@ -206,15 +301,24 @@ object Mp3Id3Metadata {
             ids.add(String(data, pos, z - pos, Charsets.ISO_8859_1))
             pos = z + 1
         }
-        return ids
+        return CtocEntry(elementId = elementId, isTopLevel = isTopLevel, childIds = ids)
     }
 
-    private fun decodeTextFrame(data: ByteArray, start: Int, end: Int): String? {
+    private fun decodeTextFrame(data: ByteArray, start: Int, end: Int, versionMajor: Int = 3): String? {
         if (start >= end) return null
         val encoding = data[start].toInt() and 0xFF
         val payloadStart = start + 1
         if (payloadStart >= end) return null
-        return decodeEncodedString(data, payloadStart, end, encoding).trimEnd('\u0000').trim().takeIf { it.isNotEmpty() }
+        val decoded = decodeEncodedString(data, payloadStart, end, encoding)
+        return if (versionMajor == 4 && '\u0000' in decoded) {
+            decoded.split('\u0000')
+                .map { it.trim('\uFEFF').trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString(", ")
+                .takeIf { it.isNotEmpty() }
+        } else {
+            decoded.trimEnd('\u0000').replace("\u0000", ", ").trim().takeIf { it.isNotEmpty() }
+        }
     }
 
     private fun decodeCommFrame(data: ByteArray, start: Int, end: Int): String? {
@@ -226,19 +330,20 @@ object Mp3Id3Metadata {
         return decodeEncodedString(data, pos, end, encoding).trimEnd('\u0000').trim().takeIf { it.isNotEmpty() }
     }
 
-    private fun decodeApicFrame(data: ByteArray, start: Int, end: Int): Pair<String, ByteArray>? {
+    private fun decodeApicFrame(data: ByteArray, start: Int, end: Int): Triple<Int, String, ByteArray>? {
         if (start + 4 >= end) return null
         val encoding = data[start].toInt() and 0xFF
         val mimeEnd = indexOfZero(data, start + 1, end)
         if (mimeEnd < 0 || mimeEnd + 2 >= end) return null
         val mime = String(data, start + 1, mimeEnd - (start + 1), Charsets.ISO_8859_1)
             .ifBlank { "image/jpeg" }
+        val picType = data[mimeEnd + 1].toInt() and 0xFF
         val descStart = mimeEnd + 2 // skip NUL + picture type byte
         val imgStart = skipNullTerminated(data, descStart, end, encoding)
         if (imgStart >= end) return null
         val len = end - imgStart
         if (len <= 0 || len > 8 * 1024 * 1024) return null
-        return mime to data.copyOfRange(imgStart, end)
+        return Triple(picType, mime, data.copyOfRange(imgStart, end))
     }
 
     private fun skipNullTerminated(data: ByteArray, start: Int, end: Int, encoding: Int): Int {
@@ -302,7 +407,12 @@ object Mp3Id3Metadata {
         if (filled < scanLen) {
             filled += readUpTo(input, buf, scanLen - filled, offset = filled)
         }
-        return estimateMpegDurationFromBuffer(buf, filled, audioBytes)
+        val firstEstimate = estimateMpegDurationFromBuffer(buf, filled, audioBytes)
+        if (firstEstimate.exact) return firstEstimate.durationMs
+        if (firstEstimate.firstFrameOffset < 0) return firstEstimate.durationMs
+        // Check if bitrate varies across frames (VBR without Xing); if so, walk all MPEG frames in stream.
+        return scanVbrOrCbrFromStream(buf, filled, firstEstimate.firstFrameOffset, firstEstimate.firstBitrateKbps, audioBytes, input)
+            .takeIf { it > 0L } ?: firstEstimate.durationMs
     }
 
     private fun readUpTo(input: java.io.InputStream, buf: ByteArray, len: Int, offset: Int = 0): Int {
@@ -330,6 +440,107 @@ object Mp3Id3Metadata {
         }
     }
 
+    private data class InitialMpegEstimate(
+        val durationMs: Long,
+        val exact: Boolean,
+        val firstFrameOffset: Int,
+        val firstBitrateKbps: Int,
+    )
+
+    private data class MpegFrameHeader(
+        val bitrateKbps: Int,
+        val sampleRate: Int,
+        val samplesPerFrame: Long,
+        val frameSize: Int,
+    )
+
+    private fun parseMpegL3Header(buf: ByteArray, pos: Int): MpegFrameHeader? {
+        if (pos + 4 > buf.size) return null
+        val b0 = buf[pos].toInt() and 0xFF
+        val b1 = buf[pos + 1].toInt() and 0xFF
+        val b2 = buf[pos + 2].toInt() and 0xFF
+        if (b0 != 0xFF || (b1 and 0xE0) != 0xE0) return null
+        val versionBits = (b1 shr 3) and 0x03
+        val layerBits = (b1 shr 1) and 0x03
+        val bitrateIdx = (b2 shr 4) and 0x0F
+        val sampleRateIdx = (b2 shr 2) and 0x03
+        val padding = (b2 shr 1) and 0x01
+        if (versionBits == 1 || layerBits != 1 || bitrateIdx == 0 || bitrateIdx == 15 || sampleRateIdx == 3) return null
+        val isMpeg1 = (versionBits == 3)
+        val bitrateKbps = if (isMpeg1) MPEG1_L3_BITRATES[bitrateIdx] else MPEG2_L3_BITRATES[bitrateIdx]
+        val sampleRate = when (versionBits) {
+            3 -> MPEG1_SAMPLE_RATES[sampleRateIdx]
+            2 -> MPEG2_SAMPLE_RATES[sampleRateIdx]
+            0 -> MPEG25_SAMPLE_RATES[sampleRateIdx]
+            else -> 0
+        }
+        if (bitrateKbps <= 0 || sampleRate <= 0) return null
+        val samplesPerFrame = if (isMpeg1) 1152L else 576L
+        val frameSize = ((if (isMpeg1) 144 else 72) * bitrateKbps * 1000) / sampleRate + padding
+        if (frameSize < 4) return null
+        return MpegFrameHeader(bitrateKbps, sampleRate, samplesPerFrame, frameSize)
+    }
+
+    private fun scanVbrOrCbrFromStream(
+        initialBuf: ByteArray,
+        initialFilled: Int,
+        firstFrameOffset: Int,
+        firstBitrateKbps: Int,
+        audioBytes: Long,
+        restStream: java.io.InputStream,
+    ): Long {
+        var window = ByteArray(maxOf(initialFilled, 65_536))
+        System.arraycopy(initialBuf, 0, window, 0, initialFilled)
+        var valid = initialFilled
+        var pos = firstFrameOffset
+        var totalDurationSec = 0.0
+        var frameCount = 0
+        var sawVariableBitrate = false
+        var eof = false
+
+        fun ensure(needed: Int): Boolean {
+            if (pos + needed <= valid) return true
+            if (eof) return false
+            val rem = (valid - pos).coerceAtLeast(0)
+            if (rem > 0 && pos > 0) System.arraycopy(window, pos, window, 0, rem)
+            valid = rem
+            pos = 0
+            if (window.size < needed) window = window.copyOf(maxOf(window.size * 2, needed))
+            while (valid < needed) {
+                val n = restStream.read(window, valid, window.size - valid)
+                if (n <= 0) {
+                    eof = true
+                    break
+                }
+                valid += n
+            }
+            return pos + needed <= valid
+        }
+
+        while (frameCount < 2_000_000) {
+            if (!ensure(4)) break
+            val hdr = parseMpegL3Header(window, pos)
+            if (hdr == null) {
+                // Stop if we hit ID3v1 tag at tail
+                if (pos + 3 <= valid && window[pos] == 'T'.code.toByte() && window[pos + 1] == 'A'.code.toByte() && window[pos + 2] == 'G'.code.toByte()) {
+                    break
+                }
+                pos++
+                continue
+            }
+            if (!ensure(hdr.frameSize)) break
+            if (hdr.bitrateKbps != firstBitrateKbps) sawVariableBitrate = true
+            totalDurationSec += hdr.samplesPerFrame.toDouble() / hdr.sampleRate.toDouble()
+            frameCount++
+            pos += hdr.frameSize
+            // Fast path: 64 consecutive identical-bitrate frames -> CBR
+            if (!sawVariableBitrate && frameCount == 64 && !eof) {
+                return (audioBytes * 8L) / firstBitrateKbps.toLong()
+            }
+        }
+        return if (frameCount > 0) (totalDurationSec * 1000.0).toLong() else 0L
+    }
+
     private fun estimateMpegDurationMs(raf: RandomAccessFile, audioOffset: Long, fileLen: Long): Long {
         val audioBytes = (fileLen - audioOffset).coerceAtLeast(0L)
         if (audioBytes < 4L) return 0L
@@ -337,31 +548,21 @@ object Mp3Id3Metadata {
         val buf = ByteArray(scanLen)
         raf.seek(audioOffset)
         raf.readFully(buf)
-        return estimateMpegDurationFromBuffer(buf, scanLen, audioBytes)
+        val firstEstimate = estimateMpegDurationFromBuffer(buf, scanLen, audioBytes)
+        if (firstEstimate.exact || firstEstimate.firstFrameOffset < 0) return firstEstimate.durationMs
+        val restStream = object : java.io.InputStream() {
+            override fun read(): Int = raf.read()
+            override fun read(b: ByteArray, off: Int, len: Int): Int = raf.read(b, off, len)
+        }
+        return scanVbrOrCbrFromStream(buf, scanLen, firstEstimate.firstFrameOffset, firstEstimate.firstBitrateKbps, audioBytes, restStream)
+            .takeIf { it > 0L } ?: firstEstimate.durationMs
     }
 
-    private fun estimateMpegDurationFromBuffer(buf: ByteArray, scanLen: Int, audioBytes: Long): Long {
+    private fun estimateMpegDurationFromBuffer(buf: ByteArray, scanLen: Int, audioBytes: Long): InitialMpegEstimate {
         // Find first valid MPEG1/2 Layer III frame header
         for (i in 0 until scanLen - 4) {
-            val b0 = buf[i].toInt() and 0xFF
-            val b1 = buf[i + 1].toInt() and 0xFF
-            val b2 = buf[i + 2].toInt() and 0xFF
-            if (b0 != 0xFF || (b1 and 0xE0) != 0xE0) continue
-            val versionBits = (b1 shr 3) and 0x03
-            val layerBits = (b1 shr 1) and 0x03
-            val bitrateIdx = (b2 shr 4) and 0x0F
-            val sampleRateIdx = (b2 shr 2) and 0x03
-            if (versionBits == 1 || layerBits != 1 || bitrateIdx == 0 || bitrateIdx == 15 || sampleRateIdx == 3) continue
-
-            val isMpeg1 = (versionBits == 3)
-            val bitrateKbps = if (isMpeg1) MPEG1_L3_BITRATES[bitrateIdx] else MPEG2_L3_BITRATES[bitrateIdx]
-            val sampleRate = when (versionBits) {
-                3 -> MPEG1_SAMPLE_RATES[sampleRateIdx]
-                2 -> MPEG2_SAMPLE_RATES[sampleRateIdx]
-                0 -> MPEG25_SAMPLE_RATES[sampleRateIdx]
-                else -> 0
-            }
-            if (bitrateKbps <= 0 || sampleRate <= 0) continue
+            val hdr = parseMpegL3Header(buf, i) ?: continue
+            val isMpeg1 = (((buf[i + 1].toInt() and 0xFF) shr 3) and 0x03) == 3
 
             // Check Xing / Info VBR header inside first frame
             val channelMode = ((buf[i + 3].toInt() and 0xFF) shr 6) and 0x03
@@ -377,18 +578,27 @@ object Mp3Id3Metadata {
                     val xFlags = readInt32(buf, xingPos + 4)
                     if ((xFlags and 0x01) != 0) {
                         val frames = readUInt32(buf, xingPos + 8)
-                        val samplesPerFrame = if (isMpeg1) 1152L else 576L
                         if (frames > 0L) {
-                            return (frames * samplesPerFrame * 1000L) / sampleRate.toLong()
+                            return InitialMpegEstimate(
+                                durationMs = (frames * hdr.samplesPerFrame * 1000L) / hdr.sampleRate.toLong(),
+                                exact = true,
+                                firstFrameOffset = i,
+                                firstBitrateKbps = hdr.bitrateKbps,
+                            )
                         }
                     }
                 }
             }
 
             // CBR estimate: durationMs = (audioBytes * 8) / bitrateKbps
-            return (audioBytes * 8L) / bitrateKbps.toLong()
+            return InitialMpegEstimate(
+                durationMs = (audioBytes * 8L) / hdr.bitrateKbps.toLong(),
+                exact = false,
+                firstFrameOffset = i,
+                firstBitrateKbps = hdr.bitrateKbps,
+            )
         }
-        return 0L
+        return InitialMpegEstimate(0L, true, -1, 0)
     }
 
     private fun indexOfZero(data: ByteArray, start: Int, end: Int): Int {

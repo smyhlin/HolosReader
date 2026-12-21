@@ -285,4 +285,61 @@ class PublicationLocatorTest {
         ) { blocksShared }
         assertEquals(LocatorNavigationPlan.Unplaced("missing_locator"), unplacedNoLoc)
     }
+
+    @Test
+    fun r752_omitsOccWhenAbsentAndPreservesExplicitValues() {
+        val legacyJson = """{"v":1,"pub":"old-book","si":2,"href":"interlude.xhtml","bi":0,"unit":"utf16_code_unit","s":0,"e":4,"q":"Test"}"""
+        val parsedLegacy = PublicationLocator.fromJson(legacyJson)!!
+        org.junit.Assert.assertFalse("legacy locator without occ must have hasExplicitOccurrence=false", parsedLegacy.hasExplicitOccurrence)
+        val remapped = parsedLegacy.copy(publicationId = "new-book").toJson()
+        org.junit.Assert.assertFalse("remapped legacy locator must not synthesize occ", remapped.contains("\"occ\""))
+
+        val explicitZero = PublicationLocator.fromJson("""{"v":1,"pub":"old-book","si":1,"href":"interlude.xhtml","occ":0,"bi":0,"unit":"utf16_code_unit","s":0,"e":4,"q":"Test"}""")!!
+        assertTrue(explicitZero.hasExplicitOccurrence)
+        assertTrue(explicitZero.copy(publicationId = "new-book").toJson().contains("\"occ\":0"))
+    }
+
+    @Test
+    fun r681_usesContextToDisambiguateRepeatedQuoteInsideSameAnchoredBlock() {
+        val quote = "A".repeat(200)
+        val blockText = quote + " First verse. " + quote + " Unique ending."
+        val s = listOf(SpineItem(0, "s0", "ch1.xhtml", "application/xhtml+xml"))
+        val blocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, blockText, anchorId = "p1"))
+        val loc = PublicationLocator(
+            publicationId = "pub-1",
+            spineIndex = 0,
+            spineHref = "ch1.xhtml",
+            blockIndex = 99,
+            startOffset = 0,
+            endOffset = 200,
+            quote = quote,
+            prefixContext = "First verse. ",
+            suffixContext = " Unique ending.",
+            anchorId = "p1",
+        )
+        val res = PublicationLocatorResolver.resolve(loc, "pub-1", "content-new", s) { blocks }
+        assertTrue(res is LocatorResolution.Relocated)
+        val rel = res as LocatorResolution.Relocated
+        assertEquals(214, rel.startOffset)
+        assertEquals(414, rel.endOffset)
+
+        val tiedBlocks = listOf(ReaderBlock(0, BlockType.PARAGRAPH, "Once more. Once more.", anchorId = "p1"))
+        val tiedLoc = loc.copy(quote = "Once more.", prefixContext = "", suffixContext = "")
+        val tiedRes = PublicationLocatorResolver.resolve(tiedLoc, "pub-1", "content-new", s) { tiedBlocks }
+        assertTrue(tiedRes is LocatorResolution.Ambiguous)
+    }
+
+    @Test
+    fun r772_safePrefixDoesNotSplitSurrogatePairsOrCombiningMarks() {
+        val emoji = "\uD83D\uDE00"
+        val at80 = "a".repeat(79) + emoji + "tail"
+        val prev80 = PublicationLocatorResolver.safePrefix(at80, 80, expandForward = true)
+        assertEquals("a".repeat(79) + emoji, prev80)
+        val hard120 = "b".repeat(119) + emoji + "tail"
+        assertEquals("b".repeat(119), PublicationLocatorResolver.safePrefix(hard120, 120, expandForward = false))
+        val accent256 = "c".repeat(255) + "і\u0301tail"
+        val res256 = PublicationLocatorResolver.safePrefix(accent256, 256, expandForward = false)
+        org.junit.Assert.assertFalse(res256.endsWith("і"))
+        assertTrue(res256.length <= 256)
+    }
 }

@@ -103,6 +103,7 @@ data class AudiobookPlaybackState(
     val playbackSpeed: Float = 1.0f,
     val updatedAtMs: Long = 0L,
     val trackLocalMs: Long = -1L,
+    val completed: Boolean = false,
 )
 
 data class AudiobookBookmarkLocator(
@@ -171,20 +172,15 @@ object AudiobookTimeline {
     ): Int {
         if (chapters.isEmpty()) return 0
         val clampedLocal = trackLocalMs.coerceAtLeast(0L)
-        var firstOnTrack = -1
-        var matchedOnTrack = -1
+        var match = -1
         for (i in chapters.indices) {
             val ch = chapters[i]
-            if (ch.trackIndex == trackIndex) {
-                if (firstOnTrack < 0) firstOnTrack = i
-                if (clampedLocal >= ch.startMs) {
-                    matchedOnTrack = i
-                }
+            if (ch.trackIndex < trackIndex || (ch.trackIndex == trackIndex && clampedLocal >= ch.startMs)) {
+                match = i
             }
         }
-        if (matchedOnTrack >= 0) return matchedOnTrack
-        if (firstOnTrack >= 0) return firstOnTrack
-        return chapterIndexAtGlobalMs(chapters, globalMs)
+        if (match >= 0) return match
+        return 0
     }
 
     /**
@@ -309,6 +305,158 @@ object AudiobookTimeline {
     fun nextPlayableTrackIndex(tracks: List<AudiobookTrack>, afterIndex: Int): Int? =
         ((afterIndex + 1) until tracks.size).firstOrNull { !tracks[it].missing }
 
+    fun firstPlayableTrackTarget(manifest: AudiobookManifest): ResolvedPlaybackTarget? {
+        val tracks = manifest.tracks
+        val firstPlayable = tracks.indexOfFirst { !it.missing }
+        if (firstPlayable < 0) return null
+        val starts = trackGlobalStarts(tracks)
+        val globalPos = starts[firstPlayable]
+        val chIdx = chapterIndexAtPosition(manifest.chapters, firstPlayable, 0L, globalPos)
+        return ResolvedPlaybackTarget(
+            trackIndex = firstPlayable,
+            trackLocalMs = 0L,
+            globalPositionMs = globalPos,
+            chapterIndex = chIdx,
+            skippedMissingTrack = firstPlayable > 0,
+        )
+    }
+
+    fun resolveDirectionalChapterTarget(
+        manifest: AudiobookManifest,
+        currentChapterIndex: Int,
+        direction: Int,
+    ): ResolvedPlaybackTarget? {
+        val chapters = manifest.chapters
+        val tracks = manifest.tracks
+        if (chapters.isEmpty() || tracks.isEmpty() || direction == 0) return null
+        val starts = trackGlobalStarts(tracks)
+        val currentCh = chapters.getOrNull(currentChapterIndex)
+        val step = if (direction > 0) 1 else -1
+        var skipped = false
+        var idx = currentChapterIndex + step
+        while (idx in chapters.indices) {
+            val ch = chapters[idx]
+            if (currentCh != null && ch.trackIndex == currentCh.trackIndex && ch.startMs == currentCh.startMs) {
+                idx += step
+                continue
+            }
+            val track = tracks.getOrNull(ch.trackIndex)
+            if (!ch.missingTrack && track != null && !track.missing) {
+                val localMs = ch.startMs.coerceAtLeast(0L).let {
+                    if (track.durationMs > 0L) it.coerceAtMost(track.durationMs) else it
+                }
+                val globalPos = starts[ch.trackIndex] + localMs
+                return ResolvedPlaybackTarget(
+                    trackIndex = ch.trackIndex,
+                    trackLocalMs = localMs,
+                    globalPositionMs = globalPos,
+                    chapterIndex = idx,
+                    skippedMissingTrack = skipped,
+                )
+            }
+            skipped = true
+            idx += step
+        }
+        return null
+    }
+
+    fun resolveRelativeSeekTarget(
+        manifest: AudiobookManifest,
+        currentTrackIndex: Int,
+        currentTrackLocalMs: Long,
+        deltaMs: Long,
+    ): ResolvedPlaybackTarget? {
+        val tracks = manifest.tracks
+        if (tracks.isEmpty()) return null
+        val starts = trackGlobalStarts(tracks)
+        val startIdx = currentTrackIndex.coerceIn(0, tracks.lastIndex)
+        var skipped = false
+
+        if (deltaMs == 0L) {
+            return resolveTrackTarget(manifest, startIdx, currentTrackLocalMs)
+        }
+
+        if (deltaMs > 0L) {
+            var remaining = deltaMs
+            var idx = startIdx
+            var local = currentTrackLocalMs.coerceAtLeast(0L)
+            var lastPlayableIdx = -1
+            var lastPlayableLocal = 0L
+            while (idx in tracks.indices) {
+                val t = tracks[idx]
+                if (t.missing) {
+                    skipped = true
+                    idx++
+                    local = 0L
+                    continue
+                }
+                lastPlayableIdx = idx
+                val dur = t.durationMs.coerceAtLeast(0L)
+                if (dur <= 0L) {
+                    val destLocal = local + remaining
+                    val globalPos = starts[idx] + destLocal
+                    val chIdx = chapterIndexAtPosition(manifest.chapters, idx, destLocal, globalPos)
+                    return ResolvedPlaybackTarget(idx, destLocal, globalPos, chIdx, skipped)
+                }
+                val clampedLocal = local.coerceAtMost(dur)
+                val avail = (dur - clampedLocal).coerceAtLeast(0L)
+                if (remaining <= avail) {
+                    val destLocal = clampedLocal + remaining
+                    val globalPos = starts[idx] + destLocal
+                    val chIdx = chapterIndexAtPosition(manifest.chapters, idx, destLocal, globalPos)
+                    return ResolvedPlaybackTarget(idx, destLocal, globalPos, chIdx, skipped)
+                }
+                remaining -= avail
+                lastPlayableLocal = dur
+                idx++
+                local = 0L
+            }
+            if (lastPlayableIdx < 0) return null
+            // Never rewind on forward seek when no later playable track exists.
+            val globalPos = starts[lastPlayableIdx] + lastPlayableLocal
+            val chIdx = chapterIndexAtPosition(manifest.chapters, lastPlayableIdx, lastPlayableLocal, globalPos)
+            return ResolvedPlaybackTarget(lastPlayableIdx, lastPlayableLocal, globalPos, chIdx, skipped)
+        } else {
+            var remaining = -deltaMs
+            var idx = startIdx
+            var local = currentTrackLocalMs.coerceAtLeast(0L)
+            var firstPlayableSeen = -1
+            while (idx >= 0) {
+                val t = tracks[idx]
+                if (t.missing) {
+                    skipped = true
+                    idx--
+                    if (idx >= 0) local = tracks[idx].durationMs.coerceAtLeast(0L)
+                    continue
+                }
+                val dur = t.durationMs.coerceAtLeast(0L)
+                if (idx < startIdx && dur <= 0L) {
+                    // Cannot compute offset from the end of a previous track with unknown duration;
+                    // clamp to the start of the last playable track we had a known boundary on.
+                    val anchorIdx = if (firstPlayableSeen >= 0) firstPlayableSeen else startIdx
+                    val globalPos = starts[anchorIdx]
+                    val chIdx = chapterIndexAtPosition(manifest.chapters, anchorIdx, 0L, globalPos)
+                    return ResolvedPlaybackTarget(anchorIdx, 0L, globalPos, chIdx, skipped)
+                }
+                firstPlayableSeen = idx
+                val clampedLocal = if (dur > 0L) local.coerceAtMost(dur) else local
+                if (remaining <= clampedLocal) {
+                    val destLocal = clampedLocal - remaining
+                    val globalPos = starts[idx] + destLocal
+                    val chIdx = chapterIndexAtPosition(manifest.chapters, idx, destLocal, globalPos)
+                    return ResolvedPlaybackTarget(idx, destLocal, globalPos, chIdx, skipped)
+                }
+                remaining -= clampedLocal
+                idx--
+                if (idx >= 0) local = tracks[idx].durationMs.coerceAtLeast(0L)
+            }
+            if (firstPlayableSeen < 0) return null
+            val globalPos = starts[firstPlayableSeen]
+            val chIdx = chapterIndexAtPosition(manifest.chapters, firstPlayableSeen, 0L, globalPos)
+            return ResolvedPlaybackTarget(firstPlayableSeen, 0L, globalPos, chIdx, skipped)
+        }
+    }
+
     fun toGlobalMs(tracks: List<AudiobookTrack>, trackIndex: Int, trackLocalMs: Long): Long {
         if (tracks.isEmpty()) return trackLocalMs.coerceAtLeast(0L)
         val idx = trackIndex.coerceIn(0, tracks.lastIndex)
@@ -321,6 +469,9 @@ object AudiobookTimeline {
 }
 
 object AudiobookManifestJson {
+
+    internal const val MAX_MANIFEST_JSON_VALUES = 100_000
+    internal const val MAX_MANIFEST_JSON_BYTES = 4 * 1024 * 1024
 
     fun serialize(manifest: AudiobookManifest): String {
         val sb = StringBuilder(2048)
@@ -391,7 +542,10 @@ object AudiobookManifestJson {
     }
 
     fun parse(jsonText: String): AudiobookManifest {
-        val root = BoundedJson(jsonText).read()
+        require(jsonText.toByteArray(Charsets.UTF_8).size <= MAX_MANIFEST_JSON_BYTES) {
+            "Audiobook manifest JSON exceeds size limit"
+        }
+        val root = BoundedJson(jsonText, maxValues = MAX_MANIFEST_JSON_VALUES).read()
         val schemaVersion = asLong(root["schemaVersion"])?.toInt() ?: AudiobookManifest.CURRENT_SCHEMA_VERSION
         val publicationKind = root["publicationKind"] as? String ?: AudiobookManifest.PUBLICATION_KIND
         val originKind = AudiobookOriginKind.fromWire(root["originAudioKind"] as? String)

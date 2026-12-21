@@ -12,7 +12,10 @@ import com.holos.reader.tts.TimingGranularity
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InterruptedIOException
+import java.io.OutputStream
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -498,6 +501,159 @@ class ReaderChapterRenderTest {
         assertEquals(defaultWav, cacheFor(overrides.snapshot.revision).find())
     }
 
+    @Test fun r746_mixedNumbersStayConsistentAcrossPlaySaveAndExcludeLegacyV3Cache() = temp { directory ->
+        val cases = listOf(
+            "Візьміть 1½ склянки води." to "Візьміть одна ціла одна друга склянки води.",
+            "Маса 2½ кг." to "Маса дві цілі одна друга кілограма.",
+            "2 ½ кг" to "дві цілі одна друга кілограма.",
+            "Темп 3¾." to "Темп три цілі три четвертих.",
+            "½" to "одна друга.",
+            "¼" to "одна четверта.",
+            "¾" to "три четвертих.",
+            "⅓" to "одна третя.",
+            "Частка 1/2." to "Частка один на два.",
+            "Дата 22/08/2025." to "Дата двадцять другого серпня дві тисячі двадцять п'ятого року.",
+        )
+        val fractionBlocks = cases.mapIndexed { idx, (raw, _) ->
+            ReaderBlock(idx, BlockType.PARAGRAPH, raw)
+        }
+
+        // Play segment preparation (same function used by ReaderApiV1)
+        for ((raw, expected) in cases) {
+            val segs = readerNarrationSegments(raw, maxPoints = 2000, stressify = { it })
+            assertEquals(listOf(expected), segs)
+            assertFalse("Residual fraction slash in $raw -> $segs", segs.any { '\u2044' in it || '/' in it })
+        }
+
+        // Save Audio request payload preparation (ReaderChapterJob)
+        val request = ReaderChapterJob(
+            chapterIndex = 3,
+            blocks = fractionBlocks,
+            speed = 1f,
+            capabilities = caps,
+            offline = offline,
+            stressify = { it },
+        )
+        val payload = request.body.decodeToString()
+        for ((_, expected) in cases) {
+            assertTrue("Save payload missing expected text: $expected\n$payload", payload.contains(expected))
+        }
+        assertFalse("Save payload contains residual fraction slash", '\u2044' in payload)
+        assertFalse("Save payload contains fused 1½ numerator", payload.contains("одинадцять"))
+
+        // Prepared-audio cache identity excludes stale uk-reader-stress-v3 recordings
+        assertEquals("uk-reader-stress-v4", READER_PREPARATION_REVISION)
+        val currentCache = ReaderChapterCache(directory, "fixture_book", 3, origin, 1f, fractionBlocks)
+        fun cachePrefixFor(revision: String): String {
+            val hash = MessageDigest.getInstance("SHA-256")
+            fun add(value: String) {
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                hash.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
+                hash.update(bytes)
+            }
+            add("reader-api-v1")
+            add(READER_PREPARED_TEXT_MODE)
+            add(revision)
+            add(origin.address)
+            add(1f.toString())
+            for (block in currentCache.spoken) {
+                add(block.index.toString())
+                add(block.text)
+            }
+            return "fixture_book_ch3_${hash.digest().readerHex().take(40)}"
+        }
+        val ids = fractionBlocks.map { it.index }
+        fun seedValidCache(prefix: String, tag: Char): File {
+            val wav = File(directory, "$prefix${tag.toString().repeat(40)}.wav")
+            val framesPerBlock = 240
+            val dataBytes = ids.size * framesPerBlock * 2
+            wav.writeBytes(
+                ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put("RIFF".toByteArray(Charsets.US_ASCII)).putInt(dataBytes + 36)
+                    put("WAVEfmt ".toByteArray(Charsets.US_ASCII)).putInt(16)
+                    putShort(1).putShort(1).putInt(24000).putInt(48000).putShort(2).putShort(16)
+                    put("data".toByteArray(Charsets.US_ASCII)).putInt(dataBytes)
+                }.array()
+            )
+            val idxText = ids.mapIndexed { i, id -> "$id\t${i * framesPerBlock}\t$framesPerBlock\n" }.joinToString("")
+            File(wav.path + ".idx").writeText(idxText)
+            File(wav.path + ".ready").writeText("version=2\nsampleRate=24000\ndataBytes=$dataBytes\nblockCount=${ids.size}\n")
+            assertNotNull("Seeded cache must be valid for OfflineAudioCache", OfflineAudioCache.validate(wav, ids))
+            return wav
+        }
+        val stalePrefix = cachePrefixFor("uk-reader-stress-v3")
+        val currentPrefix = cachePrefixFor("uk-reader-stress-v4")
+        assertNotEquals(stalePrefix, currentPrefix)
+        seedValidCache(stalePrefix, 'a')
+        assertNull("Stale v3 Save cache must not match v4 lookup", currentCache.find())
+        val freshWav = seedValidCache(currentPrefix, 'b')
+        assertEquals("Current v4 Save cache must match v4 lookup", freshWav, currentCache.find())
+    }
+
+    @Test fun r747_decimalRangesStayConsistentAcrossPlayAndSavePreparation() {
+        val cases = listOf(
+            "Значення 1,5–2,5." to "Значення одна ціла п'ять десятих: дві цілі п'ять десятих.",
+            "Значення 1.5-2.5." to "Значення одна ціла п'ять десятих: дві цілі п'ять десятих.",
+            "У межах 0,25 — 0,75." to "У межах нуль цілих двадцять п'ять сотих: нуль цілих сімдесят п'ять сотих.",
+            "0,5–2" to "нуль цілих п'ять десятих: два.",
+            "2–2,50" to "два: дві цілі п'ятдесят сотих.",
+            "10–20" to "десять: двадцять.",
+        )
+        val rangeBlocks = cases.mapIndexed { idx, (raw, _) ->
+            ReaderBlock(idx, BlockType.PARAGRAPH, raw)
+        }
+        for ((raw, expected) in cases) {
+            val segs = readerNarrationSegments(raw, maxPoints = 2000, stressify = { it })
+            assertEquals(listOf(expected), segs)
+            assertFalse("Split integer replaced decimal in $raw -> $segs", segs.any { "один," in it || "один." in it })
+        }
+        val request = ReaderChapterJob(
+            chapterIndex = 4,
+            blocks = rangeBlocks,
+            speed = 1f,
+            capabilities = caps,
+            offline = offline,
+            stressify = { it },
+        )
+        val payload = request.body.decodeToString()
+        for ((_, expected) in cases) {
+            assertTrue("Save payload missing expected decimal range: $expected\n$payload", payload.contains(expected))
+        }
+        assertFalse("Save payload contains split comma decimal", "один," in payload)
+        assertFalse("Save payload contains split point decimal", "один." in payload)
+    }
+
+    @Test fun r753_clockTimeAndFollowingQuantityStaySeparateAcrossPlayAndSave() {
+        val cases = listOf(
+            "О 12:30 100 грн." to "О дванадцять годин тридцять хвилин сто гривень.",
+            "О 12:30:15 100 учасників фінішували." to "О дванадцять годин тридцять хвилин п'ятнадцять секунд сто учасників фінішували.",
+            "О 12:30 500 000 людей." to "О дванадцять годин тридцять хвилин п'ятсот тисяч людей.",
+            "Переказ: 500 000 грн." to "Переказ: п'ятсот тисяч гривень.",
+            "О 12:30 50 людей." to "О дванадцять годин тридцять хвилин п'ятдесят людей.",
+        )
+        val clockBlocks = cases.mapIndexed { idx, (raw, _) ->
+            ReaderBlock(idx, BlockType.PARAGRAPH, raw)
+        }
+        for ((raw, expected) in cases) {
+            val segs = readerNarrationSegments(raw, maxPoints = 2000, stressify = { it })
+            assertEquals(listOf(expected), segs)
+            assertFalse("Merged clock+quantity in $raw -> $segs", segs.any { "тридцять тисяч" in it || "п'ятнадцять тисяч" in it })
+        }
+        val request = ReaderChapterJob(
+            chapterIndex = 5,
+            blocks = clockBlocks,
+            speed = 1f,
+            capabilities = caps,
+            offline = offline,
+            stressify = { it },
+        )
+        val payload = request.body.decodeToString()
+        for ((_, expected) in cases) {
+            assertTrue("Save payload missing expected clock+quantity: $expected\n$payload", payload.contains(expected))
+        }
+        assertFalse("Save payload merged clock minute and amount", "тридцять тисяч" in payload)
+    }
+
     private fun cache(directory: File, speed: Float = 1f, endpoint: ReaderOrigin = origin, source: List<ReaderBlock> = blocks) =
         ReaderChapterCache(directory, "fixture_book", 5, endpoint, speed, source)
 
@@ -645,6 +801,7 @@ class ReaderChapterRenderTest {
         private val advertiseTimingSidecar: Boolean = false,
         private val timingSidecarProvider: ((generation: String) -> ByteArray?)? = null,
         private val onFirstPut: () -> Unit = {},
+        private val opusPayload: ByteArray = "OggS-synthetic-compressed-chapter-payload".toByteArray(Charsets.UTF_8),
     ) {
         var discoveryRequests = 0
         var wavRequests = 0
@@ -655,7 +812,7 @@ class ReaderChapterRenderTest {
         private var lastJobId = ""
         private var requestHash = ""
         private var requestedOpus = false
-        private val opusBytes = "OggS-synthetic-compressed-chapter-payload".toByteArray(Charsets.UTF_8)
+        private val opusBytes = opusPayload
         private val descriptor = """{"voice":"$voiceId","recipe":"fixture-recipe","backend":"cpu","sampleRate":24000,"channels":1,"format":"pcm_s16le"}"""
         private val opusFields = if (advertiseOpusOffline)
             ""","audioFormats":["pcm_s16le","ogg_opus"],"opusProfile":{"codec":"opus","container":"ogg","channels":1,"inputSampleRate":24000,"outputSampleRate":48000,"bitrateBps":32000,"frameDurationMs":20,"timeline":"presentation_frames_after_preskip_excluding_end_padding"}"""
@@ -953,6 +1110,517 @@ class ReaderChapterRenderTest {
                 availableVoices = localVoices,
             ),
         )
+    }
+
+    @Test
+    fun r809_opusDecodeToWavClassifiesStorageFaultsAndPreservesNonStorageErrors() = temp { directory ->
+        val oggFile = File(directory, "chapter.ogg")
+        val twoSecOpus = buildSyntheticOggOpus(preSkip48k = 0, packetFrames48k = 960, packetCount = 100)
+        oggFile.writeBytes(twoSecOpus)
+
+        // Control 1: Normal 2s mono 24 kHz output produces exact 96,044-byte RIFF/WAVE file.
+        val goodWav = File(directory, "good.wav")
+        val summary = OggOpusLiveDecoder.decodeToWavFileWithSeams(
+            oggFile = oggFile,
+            wavFile = goodWav,
+            targetSampleRate = 24_000,
+            cancel = ReaderRequestCancellation(),
+            createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+        )
+        assertEquals(48_000L, summary.emittedTargetFrames)
+        assertEquals(96_044L, goodWav.length())
+        val header = goodWav.readBytes().copyOf(44)
+        val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals("RIFF", String(header, 0, 4, Charsets.US_ASCII))
+        assertEquals(96_036, bb.getInt(4))
+        assertEquals("data", String(header, 36, 4, Charsets.US_ASCII))
+        assertEquals(96_000, bb.getInt(40))
+
+        // Control 2: Actual directory destination open fails with ReaderLocalStorageException(FileNotFoundException).
+        val dirDest = File(directory, "dir-dest").apply { mkdirs() }
+        val openDirErr = assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = dirDest,
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+            )
+        }
+        assertTrue(openDirErr.cause is FileNotFoundException)
+
+        // Control 3: Actual Linux /dev/full ENOSPC fault throws ReaderLocalStorageException.
+        val devFull = File("/dev/full")
+        if (devFull.exists() && devFull.canWrite()) {
+            val enospcErr = assertThrows(ReaderLocalStorageException::class.java) {
+                OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                    oggFile = oggFile,
+                    wavFile = devFull,
+                    targetSampleRate = 24_000,
+                    cancel = ReaderRequestCancellation(),
+                    createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                )
+            }
+            assertTrue(enospcErr.cause is IOException)
+        }
+
+        // Control 4: Invalid Ogg capture pattern stays plain IOException (not storage).
+        val badOgg = File(directory, "bad.ogg").apply { writeBytes("NOPE-not-an-ogg-stream".toByteArray(Charsets.US_ASCII)) }
+        val badOggErr = assertThrows(IOException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = badOgg,
+                wavFile = File(directory, "bad.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+            )
+        }
+        assertFalse(badOggErr is ReaderLocalStorageException)
+
+        // Control 5: Cancel during demux stays InterruptedIOException.
+        var cancelledFlag = false
+        val cancel = ReaderRequestCancellation { cancelledFlag }
+        var decodedPackets = 0
+        assertThrows(InterruptedIOException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "cancel.wav"),
+                targetSampleRate = 24_000,
+                cancel = cancel,
+                createPacketDecoder = {
+                    DeterministicOpusPacketDecoder(960) {
+                        if (++decodedPackets == 2) cancelledFlag = true
+                    }
+                },
+            )
+        }
+
+        // Boundary seam checks: every single destination failure wraps as ReaderLocalStorageException.
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "open-fail.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openOutput = { throw IOException("open denied") },
+            )
+        }
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "pcm-write-fail-1.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openOutput = { FaultingOutputStream(failOnWriteCall = 1) },
+            )
+        }
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "pcm-write-fail-flush.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openOutput = { FaultingOutputStream(failOnWriteCall = 2) },
+            )
+        }
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "flush-fail.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openOutput = { FaultingOutputStream(failOnFlush = true) },
+            )
+        }
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "close-fail.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openOutput = { FaultingOutputStream(failOnClose = true) },
+            )
+        }
+        val headerBaseWav = File(directory, "header-base.wav")
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = headerBaseWav,
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openHeaderWriter = { throw IOException("header open failed") },
+            )
+        }
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = headerBaseWav,
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openHeaderWriter = { FaultingHeaderWriter(failOnSeek = true) },
+            )
+        }
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = headerBaseWav,
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openHeaderWriter = { FaultingHeaderWriter(failOnWrite = true) },
+            )
+        }
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = headerBaseWav,
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openHeaderWriter = { FaultingHeaderWriter(failOnSync = true) },
+            )
+        }
+        assertThrows(ReaderLocalStorageException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = headerBaseWav,
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openHeaderWriter = { FaultingHeaderWriter(failOnClose = true) },
+            )
+        }
+
+        // Primary non-storage errors are preserved even when output close() also fails with ENOSPC.
+        var cancelCloseFlag = false
+        val cancelWithCloseFault = ReaderRequestCancellation { cancelCloseFlag }
+        var cancelPackets = 0
+        val preservedCancel = assertThrows(InterruptedIOException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "cancel-close.wav"),
+                targetSampleRate = 24_000,
+                cancel = cancelWithCloseFault,
+                createPacketDecoder = {
+                    DeterministicOpusPacketDecoder(960) {
+                        if (++cancelPackets == 2) cancelCloseFlag = true
+                    }
+                },
+                openOutput = { FaultingOutputStream(failOnFlush = true, failOnClose = true) },
+            )
+        }
+        assertEquals(1, preservedCancel.suppressed.size)
+
+        val preservedMalformed = assertThrows(IOException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = badOgg,
+                wavFile = File(directory, "malformed-close.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openOutput = { FaultingOutputStream(failOnFlush = true, failOnClose = true) },
+            )
+        }
+        assertFalse(preservedMalformed is ReaderLocalStorageException)
+        assertEquals(1, preservedMalformed.suppressed.size)
+
+        val preservedCodec = assertThrows(IOException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "codec-close.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = {
+                    DeterministicOpusPacketDecoder(960) { throw IOException("simulated codec failure") }
+                },
+                openOutput = { FaultingOutputStream(failOnFlush = true, failOnClose = true) },
+            )
+        }
+        assertFalse(preservedCodec is ReaderLocalStorageException)
+        assertEquals("simulated codec failure", preservedCodec.message)
+        assertEquals(1, preservedCodec.suppressed.size)
+
+        val preservedSizeLimit = assertThrows(IOException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "size-limit.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                openOutput = { FaultingOutputStream(failOnFlush = true, failOnClose = true) },
+                maxDataBytes = 4_096L,
+            )
+        }
+        assertFalse(preservedSizeLimit is ReaderLocalStorageException)
+        assertEquals("Decoded WAV exceeds chapter size limit", preservedSizeLimit.message)
+        assertEquals(1, preservedSizeLimit.suppressed.size)
+
+        val preservedEmpty = assertThrows(IOException::class.java) {
+            OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                oggFile = oggFile,
+                wavFile = File(directory, "zero-frames.wav"),
+                targetSampleRate = 24_000,
+                cancel = ReaderRequestCancellation(),
+                createPacketDecoder = { DeterministicOpusPacketDecoder(0) },
+            )
+        }
+        assertFalse(preservedEmpty is ReaderLocalStorageException)
+    }
+
+    @Test
+    fun r809_renderMapsRealOpusWriterStorageFaultsToLocalizedStorageAdviceAndCleansStaging() = temp { directory ->
+        val cache = cache(directory)
+        val existingWav = testRenderer(Fixture().client()).render(cache, ReaderRequestCancellation(), { true }) { _, _, _ -> }
+        val twoSecOpus = buildSyntheticOggOpus(preSkip48k = 0, packetFrames48k = 960, packetCount = 100)
+
+        fun assertNoStagingDirs() {
+            val remaining = directory.listFiles().orEmpty().filter { it.name.startsWith(".reader-audio-") }
+            assertTrue("Expected staging dirs removed, found: ${remaining.map { it.name }}", remaining.isEmpty())
+        }
+
+        fun renderWith(
+            fixture: Fixture,
+            cancel: ReaderRequestCancellation = ReaderRequestCancellation(),
+            decode: (File, File, Int, ReaderRequestCancellation) -> Unit,
+        ) = ReaderChapterRender(
+            api = fixture.client(),
+            transportPolicy = { LiveTransportPolicy.DATA_SAVER },
+            isMeteredNetwork = { true },
+            deviceHasOpusDecoder = { true },
+            decodeOggToWav = decode,
+            stressify = { it },
+        ).render(cache, cancel, { true }) { _, _, _ -> }
+
+        // 1. Actual directory-open fault -> STORAGE + EN/UK local free-space advice.
+        val dirFailure = assertThrows(ReaderSaveException::class.java) {
+            renderWith(Fixture(advertiseOpusOffline = true, opusPayload = twoSecOpus)) { ogg, wav, rate, cancel ->
+                wav.mkdirs()
+                OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                    oggFile = ogg,
+                    wavFile = wav,
+                    targetSampleRate = rate,
+                    cancel = cancel,
+                    createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                )
+            }
+        }
+        assertEquals(ReaderSaveStage.VALIDATE, dirFailure.stage)
+        assertEquals(ReaderSaveProblem.STORAGE, dirFailure.problem)
+        assertEquals("Could not write the audio. Check free storage.", formatRemoteSaveErrorMessage(true, dirFailure))
+        assertEquals("Не вдалося записати аудіо. Перевірте вільне місце.", formatRemoteSaveErrorMessage(false, dirFailure))
+        assertEquals(existingWav, cache.find())
+        assertNoStagingDirs()
+
+        // 2. Actual Linux /dev/full ENOSPC fault -> STORAGE + EN/UK local free-space advice.
+        val devFull = File("/dev/full")
+        if (devFull.exists() && devFull.canWrite()) {
+            val fullFailure = assertThrows(ReaderSaveException::class.java) {
+                renderWith(Fixture(advertiseOpusOffline = true, opusPayload = twoSecOpus)) { ogg, _, rate, cancel ->
+                    OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                        oggFile = ogg,
+                        wavFile = devFull,
+                        targetSampleRate = rate,
+                        cancel = cancel,
+                        createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                    )
+                }
+            }
+            assertEquals(ReaderSaveStage.VALIDATE, fullFailure.stage)
+            assertEquals(ReaderSaveProblem.STORAGE, fullFailure.problem)
+            assertEquals("Could not write the audio. Check free storage.", formatRemoteSaveErrorMessage(true, fullFailure))
+            assertEquals("Не вдалося записати аудіо. Перевірте вільне місце.", formatRemoteSaveErrorMessage(false, fullFailure))
+            assertEquals(existingWav, cache.find())
+            assertNoStagingDirs()
+        }
+
+        // 3. Invalid Ogg capture pattern -> INVALID_ARTIFACT (validation message preserved).
+        val invalidOgg = "NOPE-not-an-ogg-stream".toByteArray(Charsets.US_ASCII)
+        val invalidFailure = assertThrows(ReaderSaveException::class.java) {
+            renderWith(Fixture(advertiseOpusOffline = true, opusPayload = invalidOgg)) { ogg, wav, rate, cancel ->
+                OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                    oggFile = ogg,
+                    wavFile = wav,
+                    targetSampleRate = rate,
+                    cancel = cancel,
+                    createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                )
+            }
+        }
+        assertEquals(ReaderSaveStage.VALIDATE, invalidFailure.stage)
+        assertEquals(ReaderSaveProblem.INVALID_ARTIFACT, invalidFailure.problem)
+        assertEquals(
+            "The downloaded audio did not pass validation. Try saving again.",
+            formatRemoteSaveErrorMessage(true, invalidFailure),
+        )
+        assertEquals(
+            "Не вдалося перевірити отримане аудіо. Повторіть збереження.",
+            formatRemoteSaveErrorMessage(false, invalidFailure),
+        )
+        assertEquals(existingWav, cache.find())
+        assertNoStagingDirs()
+
+        // 4. Mid-demux cancellation -> InterruptedIOException.
+        var midCancelFlag = false
+        val cancel = ReaderRequestCancellation { midCancelFlag }
+        var packets = 0
+        assertThrows(InterruptedIOException::class.java) {
+            renderWith(Fixture(advertiseOpusOffline = true, opusPayload = twoSecOpus), cancel) { ogg, wav, rate, c ->
+                OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                    oggFile = ogg,
+                    wavFile = wav,
+                    targetSampleRate = rate,
+                    cancel = c,
+                    createPacketDecoder = {
+                        DeterministicOpusPacketDecoder(960) {
+                            if (++packets == 2) midCancelFlag = true
+                        }
+                    },
+                )
+            }
+        }
+        assertEquals(existingWav, cache.find())
+        assertNoStagingDirs()
+
+        // 5. Decoded-size limit -> INVALID_ARTIFACT.
+        val limitFailure = assertThrows(ReaderSaveException::class.java) {
+            renderWith(Fixture(advertiseOpusOffline = true, opusPayload = twoSecOpus)) { ogg, wav, rate, c ->
+                OggOpusLiveDecoder.decodeToWavFileWithSeams(
+                    oggFile = ogg,
+                    wavFile = wav,
+                    targetSampleRate = rate,
+                    cancel = c,
+                    createPacketDecoder = { DeterministicOpusPacketDecoder(960) },
+                    maxDataBytes = 4_096L,
+                )
+            }
+        }
+        assertEquals(ReaderSaveStage.VALIDATE, limitFailure.stage)
+        assertEquals(ReaderSaveProblem.INVALID_ARTIFACT, limitFailure.problem)
+        assertEquals(existingWav, cache.find())
+        assertNoStagingDirs()
+    }
+
+    private fun buildSyntheticOggOpus(
+        preSkip48k: Int,
+        packetFrames48k: Int,
+        packetCount: Int,
+    ): ByteArray {
+        fun oggPage(headerType: Int, granule: Long, payload: ByteArray): ByteArray {
+            val out = ByteArray(27 + 1 + payload.size)
+            "OggS".toByteArray(Charsets.US_ASCII).copyInto(out, 0)
+            out[4] = 0
+            out[5] = headerType.toByte()
+            for (i in 0 until 8) out[6 + i] = ((granule ushr (8 * i)) and 0xFFL).toByte()
+            out[26] = 1
+            out[27] = payload.size.toByte()
+            payload.copyInto(out, 28)
+            return out
+        }
+        val head = ByteArray(19)
+        "OpusHead".toByteArray(Charsets.US_ASCII).copyInto(head, 0)
+        head[8] = 1
+        head[9] = 1
+        head[10] = (preSkip48k and 0xFF).toByte()
+        head[11] = ((preSkip48k ushr 8) and 0xFF).toByte()
+        head[12] = (24_000 and 0xFF).toByte()
+        head[13] = ((24_000 ushr 8) and 0xFF).toByte()
+        val out = ByteArrayOutputStream()
+        out.write(oggPage(0x02, 0L, head))
+        out.write(oggPage(0x00, 0L, "OpusTags\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000".toByteArray(Charsets.US_ASCII)))
+        var granule = 0L
+        for (i in 1..packetCount) {
+            granule += packetFrames48k
+            val headerType = if (i == packetCount) 0x04 else 0x00
+            val payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(i).array()
+            out.write(oggPage(headerType, granule, payload))
+        }
+        return out.toByteArray()
+    }
+
+    private class DeterministicOpusPacketDecoder(
+        private val framesPerPacket48k: Int,
+        private val onPacket: (Int) -> Unit = {},
+    ) : OpusPacketDecoder {
+        private var seen = 0
+
+        override fun configureAndStart(opusHead: ByteArray) = Unit
+
+        override fun decodePacket(
+            packet: ByteArray,
+            cancel: ReaderRequestCancellation,
+            onPcm48kBytes: (ByteArray, Int) -> Unit,
+        ) {
+            cancel.check()
+            onPacket(seen++)
+            val bytes = ByteArray(framesPerPacket48k * 2)
+            for (i in 0 until framesPerPacket48k) {
+                val sample = (((i + seen * 17) % 200) - 100) * 16
+                bytes[i * 2] = (sample and 0xFF).toByte()
+                bytes[i * 2 + 1] = ((sample ushr 8) and 0xFF).toByte()
+            }
+            onPcm48kBytes(bytes, bytes.size)
+        }
+
+        override fun finish(cancel: ReaderRequestCancellation, onPcm48kBytes: (ByteArray, Int) -> Unit) {
+            cancel.check()
+        }
+
+        override fun close() = Unit
+    }
+
+    private class FaultingOutputStream(
+        private val failOnWriteCall: Int = -1,
+        private val failOnFlush: Boolean = false,
+        private val failOnClose: Boolean = false,
+    ) : OutputStream() {
+        private var writes = 0
+
+        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            writes++
+            if (failOnWriteCall > 0 && writes == failOnWriteCall) {
+                throw IOException("simulated output write failure")
+            }
+        }
+
+        override fun flush() {
+            if (failOnFlush) throw IOException("simulated output flush failure")
+        }
+
+        override fun close() {
+            if (failOnClose) throw IOException("simulated output close failure")
+        }
+    }
+
+    private class FaultingHeaderWriter(
+        private val failOnSeek: Boolean = false,
+        private val failOnWrite: Boolean = false,
+        private val failOnSync: Boolean = false,
+        private val failOnClose: Boolean = false,
+    ) : OggOpusLiveDecoder.WavHeaderWriter {
+        override fun seek(position: Long) {
+            if (failOnSeek) throw IOException("simulated header seek failure")
+        }
+
+        override fun write(bytes: ByteArray) {
+            if (failOnWrite) throw IOException("simulated header write failure")
+        }
+
+        override fun sync() {
+            if (failOnSync) throw IOException("simulated header sync failure")
+        }
+
+        override fun close() {
+            if (failOnClose) throw IOException("simulated header close failure")
+        }
     }
 
     private fun hash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).readerHex()

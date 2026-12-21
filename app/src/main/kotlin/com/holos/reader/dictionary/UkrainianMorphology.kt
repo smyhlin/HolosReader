@@ -36,16 +36,24 @@ object UkrainianMorphology {
         val endOffset: Int,
     )
 
+    internal fun isApostropheCodePoint(cp: Int): Boolean = when (cp) {
+        '\''.code, 0x2019, 0x02BC, 0x0060, 0x02B9, 0x02BD, 0x2018, 0x201B -> true
+        else -> false
+    }
+
     fun normalizeApostrophes(input: String): String {
         if (input.isEmpty()) return input
         val sb = StringBuilder(input.length)
-        for (ch in input) {
-            sb.append(
-                when (ch) {
-                    '\u2019', '\u02BC', '\u0060', '\u02B9', '\u02BD', '\u2018', '\u201B' -> '\''
-                    else -> ch
-                }
-            )
+        var i = 0
+        while (i < input.length) {
+            val cp = input.codePointAt(i)
+            val step = Character.charCount(cp)
+            if (isApostropheCodePoint(cp)) {
+                sb.append('\'')
+            } else {
+                sb.appendCodePoint(cp)
+            }
+            i += step
         }
         return sb.toString()
     }
@@ -65,32 +73,60 @@ object UkrainianMorphology {
      * acute stress marks, trims surrounding punctuation, collapses whitespace, and lowercases with
      * Locale.ROOT (keeping ґ/г, і/и, ї/і, є/е and lexical diacritics distinct).
      */
+    private fun trimOuterCodePoints(input: String): String {
+        if (input.isEmpty()) return ""
+        var start = 0
+        var end = input.length
+        // R834 + S197: Trim the full outer run of non-letter/non-digit punctuation, apostrophes,
+        // and hyphens using full Unicode code points (preserving supplementary-plane letters like 𠮷
+        // and trailing combining/spacing marks like Devanagari vowel signs and combining acute).
+        while (start < end) {
+            val cp = input.codePointAt(start)
+            val isTrim = !Character.isLetterOrDigit(cp) || cp == '\''.code || cp == '-'.code
+            if (!isTrim) break
+            start += Character.charCount(cp)
+        }
+        while (end > start) {
+            val cp = input.codePointBefore(end)
+            val isTrim = (!Character.isLetterOrDigit(cp) && !isWordMarkCodePoint(cp)) ||
+                cp == '\''.code || cp == '-'.code
+            if (!isTrim) break
+            end -= Character.charCount(cp)
+        }
+        return if (start >= end) "" else input.substring(start, end)
+    }
+
+    private fun lowercaseWholePreservingDottedI(input: String): String {
+        // R867: Use whole-string Locale.ROOT lowercasing so context-sensitive Unicode SpecialCasing
+        // (e.g. Greek word-final Σ -> ς in ΦΩΣ -> φως, while internal ΣΩΜΑ -> σωμα) works cleanly,
+        // while preserving dotted-I (U+0130 -> 'i' without combining dot above).
+        val noDottedI = if (input.indexOf('\u0130') >= 0) input.replace("\u0130", "i") else input
+        return noDottedI.lowercase(Locale.ROOT)
+    }
+
     fun normalizeForLookup(raw: String): String {
         val precomposed = Normalizer.normalize(normalizeApostrophes(raw), Normalizer.Form.NFC)
-        // R641: Preserve trailing word-attached combining/spacing marks (e.g. Devanagari vowel signs
-        // U+093E/U+0940) while still trimming outer punctuation and stray leading marks.
-        val cleaned = Normalizer.normalize(stripStressMarks(precomposed), Normalizer.Form.NFC)
-            .trim()
-            .trimStart { ch -> !ch.isLetterOrDigit() && ch != '\'' && ch != '-' }
-            .trimEnd { ch -> !ch.isLetterOrDigit() && !isWordMark(ch) && ch != '\'' && ch != '-' }
-            .trim('\'', '-')
+        val unstressed = Normalizer.normalize(stripStressMarks(precomposed), Normalizer.Form.NFC)
+        val cleaned = trimOuterCodePoints(unstressed)
         if (cleaned.isEmpty()) return ""
         val sb = StringBuilder(cleaned.length)
         var prevSpace = false
-        for (ch in cleaned) {
-            if (ch.isWhitespace()) {
+        var i = 0
+        while (i < cleaned.length) {
+            val cp = cleaned.codePointAt(i)
+            val step = Character.charCount(cp)
+            if (Character.isWhitespace(cp)) {
                 if (!prevSpace && sb.isNotEmpty()) {
                     sb.append(' ')
                     prevSpace = true
                 }
             } else {
                 prevSpace = false
-                sb.append(
-                    if (ch == '\u0130') "i" else ch.lowercaseChar()
-                )
+                sb.appendCodePoint(cp)
             }
+            i += step
         }
-        return sb.toString().trim()
+        return lowercaseWholePreservingDottedI(sb.toString().trim())
     }
 
     /**
@@ -99,12 +135,11 @@ object UkrainianMorphology {
      * combining acute stress marks (`\u0301`) and trailing word-attached vowel signs, and lowercases
      * with Locale.ROOT.
      */
-    fun normalizeForStressedComparison(raw: String): String =
-        Normalizer.normalize(normalizeApostrophes(raw.trim()), Normalizer.Form.NFC)
-            .trimStart { ch -> !ch.isLetterOrDigit() && ch != '\'' && ch != '-' }
-            .trimEnd { ch -> !ch.isLetterOrDigit() && !isWordMark(ch) && ch != '\'' && ch != '-' }
-            .trim('\'', '-')
-            .lowercase(Locale.ROOT)
+    fun normalizeForStressedComparison(raw: String): String {
+        val nfc = Normalizer.normalize(normalizeApostrophes(raw.trim()), Normalizer.Form.NFC)
+        val cleaned = trimOuterCodePoints(nfc)
+        return lowercaseWholePreservingDottedI(cleaned)
+    }
 
     fun hasCyrillic(text: String): Boolean =
         text.any { ch -> ch in '\u0400'..'\u04FF' }
@@ -128,18 +163,38 @@ object UkrainianMorphology {
         var i = 0
         val n = text.length
         while (i < n && out.size < maxWords) {
-            while (i < n && !isWordStartChar(text[i])) i++
+            while (i < n) {
+                val cp = text.codePointAt(i)
+                if (Character.isLetter(cp)) break
+                i += Character.charCount(cp)
+            }
             if (i >= n) break
             val start = i
-            i++
-            while (i < n && isWordBodyChar(text, i)) i++
+            i += Character.charCount(text.codePointAt(i))
+            while (i < n) {
+                val step = wordBodyStep(text, i)
+                if (step <= 0) break
+                i += step
+            }
             var end = i
-            while (end > start && !text[end - 1].isLetterOrDigit() && !isWordMark(text[end - 1])) {
-                end--
+            while (end > start) {
+                val cp = text.codePointBefore(end)
+                if (Character.isLetterOrDigit(cp) || isWordMarkCodePoint(cp)) break
+                end -= Character.charCount(cp)
             }
             if (end > start) {
                 val raw = text.substring(start, end)
-                if (raw.any { it.isLetter() }) {
+                var hasLetter = false
+                var j = 0
+                while (j < raw.length) {
+                    val cp = raw.codePointAt(j)
+                    if (Character.isLetter(cp)) {
+                        hasLetter = true
+                        break
+                    }
+                    j += Character.charCount(cp)
+                }
+                if (hasLetter) {
                     out.add(ExtractedWord(raw, start, end))
                 }
             }
@@ -147,22 +202,24 @@ object UkrainianMorphology {
         return out
     }
 
-    private fun isWordStartChar(ch: Char): Boolean = ch.isLetter()
-
-    private fun isWordMark(ch: Char): Boolean {
-        val type = Character.getType(ch)
+    private fun isWordMarkCodePoint(cp: Int): Boolean {
+        val type = Character.getType(cp)
         return type == Character.NON_SPACING_MARK.toInt() ||
             type == Character.COMBINING_SPACING_MARK.toInt()
     }
 
-    private fun isWordBodyChar(text: String, idx: Int): Boolean {
-        val ch = text[idx]
-        if (ch.isLetterOrDigit() || isWordMark(ch)) return true
-        if (ch == '\'' || ch == '\u2019' || ch == '\u02BC' || ch == '\u0060' || ch == '\u02B9' || ch == '-') {
-            val next = idx + 1
-            return next < text.length && text[next].isLetter()
+    private fun wordBodyStep(text: String, idx: Int): Int {
+        val cp = text.codePointAt(idx)
+        val step = Character.charCount(cp)
+        if (Character.isLetterOrDigit(cp) || isWordMarkCodePoint(cp)) return step
+        // R833: Share apostrophe predicate (including U+2018 ‘ and U+201B ‛) for internal joins only.
+        if (isApostropheCodePoint(cp) || cp == '-'.code) {
+            val next = idx + step
+            if (next < text.length && Character.isLetter(text.codePointAt(next))) {
+                return step
+            }
         }
-        return false
+        return 0
     }
 
     /**
@@ -170,7 +227,7 @@ object UkrainianMorphology {
      * Supports ambiguous forms (e.g., `коси` -> `коса`, `косити`; `води` -> `вода`, `водити`;
      * `книжок` -> `книжка`; `столом` -> `стіл`; `м'ячем` -> `м'яч`).
      */
-    fun candidateLemmas(rawSurface: String): List<LemmaCandidate> {
+    fun candidateLemmas(rawSurface: String, sourceLang: String = "auto"): List<LemmaCandidate> {
         val norm = normalizeForLookup(rawSurface)
         if (norm.isEmpty()) return emptyList()
 
@@ -194,11 +251,15 @@ object UkrainianMorphology {
             return seen.values.sortedBy { it.priority }
         }
 
+        val lang = sourceLang.trim().lowercase(Locale.ROOT)
         if (norm.length >= 2) {
-            if (hasCyrillic(norm)) {
-                generateUkrainianCandidates(norm, ::add)
-            } else if (hasLatin(norm)) {
-                generateEnglishCandidates(norm, ::add)
+            when {
+                lang == "uk" && hasCyrillic(norm) -> generateUkrainianCandidates(norm, ::add)
+                lang == "en" && hasLatin(norm) -> generateEnglishCandidates(norm, ::add)
+                lang.isEmpty() || lang == "auto" -> {
+                    if (hasCyrillic(norm)) generateUkrainianCandidates(norm, ::add)
+                    else if (hasLatin(norm)) generateEnglishCandidates(norm, ::add)
+                }
             }
         }
 
@@ -388,13 +449,46 @@ object UkrainianMorphology {
         if (word.endsWith("ied") && word.length > 4) add(word.dropLast(3) + "y", MatchKind.INFLECTED, 10)
         if (word.endsWith("es") && word.length > 3) add(word.dropLast(2), MatchKind.INFLECTED, 11)
         if (word.endsWith("s") && word.length > 3 && !word.endsWith("ss")) add(word.dropLast(1), MatchKind.INFLECTED, 10)
+        fun isEnVowel(c: Char): Boolean = c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'
+        fun isEnConsonant(c: Char): Boolean = c in 'a'..'z' && !isEnVowel(c)
+        fun isCvcSilentEStem(stem: String): Boolean {
+            if (stem.length < 3) return false
+            val c1 = stem[stem.length - 1]
+            val v = stem[stem.length - 2]
+            val c0 = stem[stem.length - 3]
+            return isEnConsonant(c1) && c1 != 'w' && c1 != 'x' && c1 != 'y' &&
+                isEnVowel(v) && isEnConsonant(c0)
+        }
+        fun isDoubledConsonantStem(stem: String): Boolean {
+            if (stem.length < 3) return false
+            val c1 = stem[stem.length - 1]
+            return c1 == stem[stem.length - 2] && isEnConsonant(c1)
+        }
         if (word.endsWith("ed") && word.length > 4) {
-            add(word.dropLast(2), MatchKind.INFLECTED, 11)
-            add(word.dropLast(1), MatchKind.INFLECTED, 12)
+            val stem = word.dropLast(2)
+            if (isCvcSilentEStem(stem)) {
+                add(stem + "e", MatchKind.INFLECTED, 11)
+                add(stem, MatchKind.INFLECTED, 12)
+            } else {
+                add(stem, MatchKind.INFLECTED, 11)
+                if (isDoubledConsonantStem(stem)) {
+                    add(stem.dropLast(1), MatchKind.INFLECTED, 12)
+                }
+                add(word.dropLast(1), MatchKind.INFLECTED, 13)
+            }
         }
         if (word.endsWith("ing") && word.length > 5) {
-            add(word.dropLast(3), MatchKind.INFLECTED, 11)
-            add(word.dropLast(3) + "e", MatchKind.INFLECTED, 12)
+            val stem = word.dropLast(3)
+            if (isCvcSilentEStem(stem)) {
+                add(stem + "e", MatchKind.INFLECTED, 11)
+                add(stem, MatchKind.INFLECTED, 12)
+            } else {
+                add(stem, MatchKind.INFLECTED, 11)
+                if (isDoubledConsonantStem(stem)) {
+                    add(stem.dropLast(1), MatchKind.INFLECTED, 12)
+                }
+                add(stem + "e", MatchKind.INFLECTED, 13)
+            }
         }
     }
 }

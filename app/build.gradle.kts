@@ -51,8 +51,8 @@ android {
         applicationId = "com.holos.reader"
         minSdk = 29
         targetSdk = 35
-        versionCode = 20
-        versionName = "6.1.2"
+        versionCode = 21
+        versionName = "6.1.3"
         testInstrumentationRunner = "com.holos.reader.test.RegressionInstrumentation"
     }
 
