@@ -19,6 +19,9 @@ internal object CalendarWords {
 
     private val spaces = Regex(SPACE)
     private val monthPattern = months.joinToString("|") { it.replace("\u0301", "\u0301?") }
+    private val dateRangePattern = pattern(
+        "($DATE_CORE)($OPT_SPACE$DASH$OPT_SPACE)($DATE_CORE)",
+    )
     private val datePattern = pattern(
         "($DATE_CORE|[0-9]{1,2}$SPACE(?:$monthPattern)$SPACE[0-9]{4})" +
             "(?:${SPACE}ро\u0301?ку|${OPT_SPACE}(р\\.))?",
@@ -52,9 +55,14 @@ internal object CalendarWords {
         yearPattern.matchEntire(input.trim().withoutStress())?.let { renderYearMatch(it, stress) }
 
     fun replaceInText(text: String, format: (String) -> String): String {
-        val dates = datePattern.replace(text) { match ->
+        val dateRanges = dateRangePattern.replace(text) { match ->
+            val left = renderRawDate(match.groupValues[1], stress = false) ?: return@replace match.value
+            val right = renderRawDate(match.groupValues[3], stress = false) ?: return@replace match.value
+            "${format(left)}${match.groupValues[2]}${format(right)}"
+        }
+        val dates = datePattern.replace(dateRanges) { match ->
             val date = renderDateMatch(match, stress = false) ?: return@replace match.value
-            format(date) + abbreviationPause(text, match, group = 2)
+            format(date) + abbreviationPause(dateRanges, match, group = 2)
         }
         val dayMonths = dayMonthPattern.replace(dates) { match ->
             val dayMonth = renderDayMonthMatch(match, stress = false) ?: return@replace match.value
@@ -87,8 +95,10 @@ internal object CalendarWords {
 
     private fun pattern(core: String): Regex = Regex("$TOKEN_START$core$TOKEN_END", RegexOption.IGNORE_CASE)
 
-    private fun renderDateMatch(match: MatchResult, stress: Boolean): String? {
-        val raw = match.groupValues[1]
+    private fun renderDateMatch(match: MatchResult, stress: Boolean): String? =
+        renderRawDate(match.groupValues[1], stress)
+
+    private fun renderRawDate(raw: String, stress: Boolean): String? {
         val (day, month, year) = when {
             '-' in raw -> {
                 val (year, month, day) = raw.split('-')

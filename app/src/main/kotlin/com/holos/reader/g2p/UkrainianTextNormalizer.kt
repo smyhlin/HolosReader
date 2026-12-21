@@ -33,10 +33,18 @@ object UkrainianTextNormalizer {
     // Inline `+` stress after a Ukrainian vowel (e.g. "Му+дрого", "Русі+")
     private val RE_INLINE_PLUS_STRESS = Regex("([аеєиіїоуюяАЕЄИІЇОУЮЯ])\\+(?=[а-щьюяґєіїА-ЩЬЮЯҐЄІЇ'’]|$|\\s|[.,!?;:\\-—–])")
 
-    // Star ratings: e.g. ★★★☆☆, ★★★, 5★
+    // Star ratings: e.g. ★★★☆☆, ★★★, 4.5★, 5★
     private val RE_MIXED_STARS = Regex("([★⭐✪✦]+)([☆✧]+)")
     private val RE_RUN_STARS = Regex("[★⭐✪✦]{2,}")
+    private val RE_DECIMAL_STARS = Regex("(?<!\\d)(\\d+[.,]\\d+)\\s*[★⭐✪✦]")
     private val RE_NUM_STARS = Regex("(?<!\\d)(\\d+)\\s*[★⭐✪✦]")
+
+    // R847: Complete superscript digit exponent attached to a numeric base (e.g. 10⁴, 10⁶, 10¹⁰, 10¹²)
+    private val SUPERSCRIPT_DIGITS = mapOf(
+        '⁰' to '0', '¹' to '1', '²' to '2', '³' to '3', '⁴' to '4',
+        '⁵' to '5', '⁶' to '6', '⁷' to '7', '⁸' to '8', '⁹' to '9',
+    )
+    private val RE_NUMERIC_SUPERSCRIPT = Regex("(?<=\\d)(⁻)?([⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
 
     private val RE_SPACE_GROUPED = Regex("""(?<![\d.,])(?<!\d:)([1-9]\d{0,2})(?: \d{3})+(?!\d)""")
     private val RE_COMMA_GROUPED = Regex("""(?<![\d.,])([1-9]\d{0,2})(,\d{3})+(?!\d|,\d)""")
@@ -52,11 +60,11 @@ object UkrainianTextNormalizer {
             "покоління|століття|сцен[аиу]?|ді[яюї]|пункт[уаі]?|арк[аиу]?|квест[уаі]?|ліг[аиу]?|орден[уаі]?|" +
             "легіон[уаі]?|сері[яюї]|модел[ьі]|тип[уаі]?|марк[аиу]?|категорі[яюї]|груп[аиу]?|сектор[уаі]?|" +
             "зон[аиу]?|блок[уаі]?|веж[аіу]|епох[аиу]?|ер[аиу]|вік[уаі]?|корол[ььяюі]|імператор[ауі]?|цар[ььяюі]?|" +
-            "княз[ььяюі]?|герцог[ауі]?|пап[аиу]|патріарх[ауі]?|лорд[ауі]?|майст[е]?р[ауі]?|маг[ауі]?|святий))\\s+([IVXLCDMІ]+)(?![\\p{L}])"
+            "княз[ььяюі]?|герцог[ауі]?|пап[аиу]|патріарх[ауі]?|лорд[ауі]?|майст[е]?р[ауі]?|маг[ауі]?|святий))\\s+([IVXLCDMІ]+)(?![\\p{L}\\p{N}])"
     )
     // Standalone uppercase multi-char Roman numerals (II, III, IV, VI, VII, VIII, IX, XI..XX, or Cyrillic ІІ, ІІІ)
     private val RE_STANDALONE_ROMAN = Regex(
-        "(?<![\\p{L}])(II|III|IV|VI|VII|VIII|IX|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX|ІІ|ІІІ)(?![\\p{L}])"
+        "(?<![\\p{L}\\p{N}])(II|III|IV|VI|VII|VIII|IX|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX|ІІ|ІІІ)(?![\\p{L}\\p{N}])"
     )
     // Standalone Latin capital I (U+0049) surrounded by Ukrainian context (e.g. "I «...»", "I:", "— I.")
     private val RE_LATIN_I_NUMERAL = Regex(
@@ -151,8 +159,14 @@ object UkrainianTextNormalizer {
 
     private val RE_TIME = Regex("""(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])""")
 
+    // R810: Major amount + currency symbol + explicit minor-unit amount (e.g. `100 ₴ 50 копійок`, `10 € 25 центів`)
+    private val RE_CURR_SPLIT_MINOR = Regex(
+        """(?iu)(?<!\d)($UNARY_SIGN)(\d+)\s*([$€₴£¥₩₿])\s*(\d+)(?=\s*(копій(?:ка|ки|ок)|коп\.?|цент(?:ів|и|а)?|пенс(?:ів|и|а)?|сен(?:ів|и|а)?)(?![\p{L}\d]))"""
+    )
     private val RE_CURR_PREFIX = Regex("""($UNARY_SIGN)([$€₴£¥₩₿])\s*($AMOUNT)""")
     private val RE_CURR_SUFFIX = Regex("""(?<!\d)($UNARY_SIGN)($AMOUNT)\s*([$€₴£¥₩₿])""")
+    // R811: Binary Unicode minus (U+2212) between numeric operands (e.g. `8−3=5`, `8 − 3 = 5`)
+    private val RE_BINARY_MINUS = Regex("""(?<=\d)\s*\u2212\s*(?=\d)""")
 
     // RPG stat transitions (10 -> 25, 10 → 25, Lv.5 ⇒ Lv.6)
     private val RE_ARROW_TRANSITION = Regex("\\s*(?:->|=>|→|⇒|➜|➔|⟶)\\s*")
@@ -230,6 +244,15 @@ object UkrainianTextNormalizer {
         "сек" to SECOND,
         "с" to SECOND,
         "грн" to HRYVNIA,
+    )
+    private val TABLESPOON = CountedUnit("столова ложка", "столові ложки", "столових ложок", genitiveSingular = "столової ложки", feminine = true)
+    // R848: Counted tablespoon abbreviation (`1 ст. л.`, `5 ст.л.`) before century `ст.`
+    private val RE_TABLESPOON = Regex(
+        """(?iu)(?<!\d)($UNARY_SIGN$AMOUNT)[ \u00A0\t]*ст\.[ \u00A0\t]*л(\.)?(?![\p{L}\d])"""
+    )
+    // R871: Hourly rates (`60 км/год`, `500 грн/год`, `30 кг/год`, `1км/год`) before standalone unit pass
+    private val RE_PER_HOUR = Regex(
+        """(?iu)(?<!\d)($UNARY_SIGN$AMOUNT)[ \u00A0\t]*(млрд|млн|грн|км|см|мм|кг|тис(?=\.))\.?[ \u00A0\t]*/[ \u00A0\t]*год(\.)?(?![\p{L}\d])"""
     )
     private val RE_NUMBER_UNIT = Regex(
         """(?iu)(?<!\d)($UNARY_SIGN$AMOUNT)\s*(млрд|млн|год|сек|грн|км|см|мм|кг|хв|тис(?=\.)|ст(?=\.)|с(?=\.))(?![\p{L}\d])(\.)?"""
@@ -467,7 +490,18 @@ object UkrainianTextNormalizer {
         // 1. Preserve patriotyk Space inline `+` stress (e.g. "Му+дрого" -> "Му́дрого") BEFORE math `+`
         text = RE_INLINE_PLUS_STRESS.replace(text, "$1$ACUTE")
 
-        // 1b. Expand '№', '²', '³', '™' and Unicode vulgar fractions BEFORE NFKC
+        // 1b. Expand numeric superscript exponents (10⁴, 10¹⁰, 10¹²) BEFORE single-char ²/³ and NFKC (R847)
+        text = RE_NUMERIC_SUPERSCRIPT.replace(text) { m ->
+            val neg = m.groupValues[1].isNotEmpty()
+            val exp = m.groupValues[2].map { SUPERSCRIPT_DIGITS.getValue(it) }.joinToString("")
+            when {
+                !neg && exp == "2" -> " в квадраті "
+                !neg && exp == "3" -> " в кубі "
+                neg -> " в степені -$exp "
+                else -> " в степені $exp "
+            }
+        }
+        // Expand '№', '²', '³', '™' and Unicode vulgar fractions BEFORE NFKC
         // (NFKC decomposes №->No, ²->2, ³->3, ™->TM, and 1½->11⁄2 fusing the whole part with the numerator).
         text = text
             .replace("№", " номер ")
@@ -502,6 +536,9 @@ object UkrainianTextNormalizer {
             val total = (m.groupValues[1].length + m.groupValues[2].length).toLong()
             val totalGen = UaNumericEngine.cardinal(total, Case.GENITIVE, Gender.FEMININE).toNormalizerApostrophe()
             " ${numberToWords(filled, feminine = true)} з $totalGen ${pluralForm(total, "зірки", "зірок", "зірок")} "
+        }
+        text = RE_DECIMAL_STARS.replace(text) { m ->
+            " ${decimalToWords(m.groupValues[1])} зірки "
         }
         text = RE_NUM_STARS.replace(text) { m ->
             val n = m.groupValues[1].toLongOrNull() ?: 1L
@@ -574,9 +611,17 @@ object UkrainianTextNormalizer {
             }.joinToString(" ")
         }
 
-        // 8. Currencies and Unicode minus.
+        // 8. Currencies and Unicode minus (R810 split major+symbol+minor before prefix; R811 binary U+2212).
+        text = RE_CURR_SPLIT_MINOR.replace(text) { m ->
+            val minorWord = m.groupValues[5].lowercase()
+            val minorFem = minorWord.startsWith("коп")
+            val minorVal = m.groupValues[4].toLongOrNull()
+            val minorSpoken = if (minorVal != null) numberToWords(minorVal, feminine = minorFem) else integerToWords(m.groupValues[4])
+            "${spokenSign(m.groupValues[1])}${currencyToWords(m.groupValues[2], m.groupValues[3])} $minorSpoken"
+        }
         text = RE_CURR_PREFIX.replace(text) { m -> spokenSign(m.groupValues[1]) + currencyToWords(m.groupValues[3], m.groupValues[2]) }
         text = RE_CURR_SUFFIX.replace(text) { m -> spokenSign(m.groupValues[1]) + currencyToWords(m.groupValues[2], m.groupValues[3]) }
+        text = RE_BINARY_MINUS.replace(text, " мінус ")
         text = Regex("\u2212(?=\\d)").replace(text, "-")
 
         // 9. Degrees, percentages, permille
@@ -589,14 +634,39 @@ object UkrainianTextNormalizer {
         text = RE_PERCENT.replace(text) { m -> speakMeasurement(m.groupValues[1], PERCENT) }
         text = RE_PERMILLE.replace(text) { m -> "${signedNumToWords(m.groupValues[1])} проміле" }
 
+        // R848: Counted tablespoon (`1 ст. л.`, `5 ст.л.`) before century `ст.`
+        text = RE_TABLESPOON.replace(text) { m ->
+            val amount = m.groupValues[1]
+            val spoken = speakMeasurement(amount, TABLESPOON)
+            val tail = text.substring(m.range.last + 1)
+            val punctuation = if (m.groupValues[2].isNotEmpty() &&
+                (tail.isBlank() || RE_SENTENCE_START_AFTER_DOT.containsMatchIn(tail))) "." else ""
+            spoken + punctuation
+        }
+
+        // R871: Hourly rates (`60 км/год`, `500 грн/год`, `30 кг/год`) before standalone unit pass
+        text = RE_PER_HOUR.replace(text) { m ->
+            val amount = m.groupValues[1]
+            val unit = NUMBER_UNITS.getValue(m.groupValues[2].lowercase())
+            val spoken = if (unit == HRYVNIA) {
+                spokenSign(amount.takeWhile { it in "+-−±" }) + currencyToWords(amount.trimStart('+', '-', '−', '±'), "₴")
+            } else speakMeasurement(amount, unit)
+            val tail = text.substring(m.range.last + 1)
+            val punctuation = if (m.groupValues[3].isNotEmpty() &&
+                (tail.isBlank() || RE_SENTENCE_START_AFTER_DOT.containsMatchIn(tail))) "." else ""
+            "$spoken за годину$punctuation"
+        }
+
+        // R830: Preserve sentence-ending period after unit abbreviations when followed by uppercase sentence start
         text = RE_NUMBER_UNIT.replace(text) { m ->
             val amount = m.groupValues[1]
             val unit = NUMBER_UNITS.getValue(m.groupValues[2].lowercase())
             val spoken = if (unit == HRYVNIA) {
-                spokenSign(amount.takeWhile { it in "+-±" }) + currencyToWords(amount.trimStart('+', '-', '±'), "₴")
+                spokenSign(amount.takeWhile { it in "+-−±" }) + currencyToWords(amount.trimStart('+', '-', '−', '±'), "₴")
             } else speakMeasurement(amount, unit)
+            val tail = text.substring(m.range.last + 1)
             val punctuation = if (m.groupValues[3].isNotEmpty() &&
-                text.substring(m.range.last + 1).isBlank()) "." else ""
+                (tail.isBlank() || RE_SENTENCE_START_AFTER_DOT.containsMatchIn(tail))) "." else ""
             spoken + punctuation
         }
 
@@ -796,10 +866,10 @@ object UkrainianTextNormalizer {
     }
 
     private fun speakMeasurement(amount: String, unit: CountedUnit): String {
-        val magnitude = amount.trimStart('+', '-', '±')
+        val magnitude = amount.trimStart('+', '-', '−', '±')
         val value = magnitude.toLongOrNull()
         return if (value == null) "${signedNumToWords(amount)} ${unit.many}"
-        else spokenSign(amount.takeWhile { it in "+-±" }) + unit.count(value)
+        else spokenSign(amount.takeWhile { it in "+-−±" }) + unit.count(value)
     }
 
     private fun signedNumToWords(s: String): String = when {
@@ -815,17 +885,22 @@ object UkrainianTextNormalizer {
 
     private fun currencyToWords(numStr: String, sym: String): String {
         val isDec = '.' in numStr || ',' in numStr
-        val n = numStr.toLongOrNull() ?: 0L
-        val fem = sym == "₴"
-        val spokenNum = if (isDec) decimalToWords(numStr) else numberToWords(n, feminine = fem)
+        val parsed = if (isDec) null else numStr.toLongOrNull()
+        val fem = sym == "₴" || sym == "¥" || sym == "₩"
+        val spokenNum = when {
+            isDec -> decimalToWords(numStr)
+            parsed != null -> numberToWords(parsed, feminine = fem)
+            else -> integerToWords(numStr)
+        }
+        val nForPlural = parsed ?: 0L
         val unit = when (sym) {
-            "$" -> if (isDec) "долара" else pluralForm(n, "долар", "долари", "доларів")
+            "$" -> if (isDec) "долара" else pluralForm(nForPlural, "долар", "долари", "доларів")
             "€" -> "євро"
-            "₴" -> if (isDec) "гривні" else HRYVNIA.form(n)
-            "£" -> if (isDec) "фунта" else pluralForm(n, "фунт", "фунти", "фунтів")
-            "¥" -> if (isDec) "єни" else pluralForm(n, "єна", "єни", "єн")
-            "₩" -> if (isDec) "вони" else pluralForm(n, "вона", "вони", "вон")
-            "₿" -> if (isDec) "біткоїна" else pluralForm(n, "біткоїн", "біткоїни", "біткоїнів")
+            "₴" -> if (isDec) "гривні" else HRYVNIA.form(nForPlural)
+            "£" -> if (isDec) "фунта" else pluralForm(nForPlural, "фунт", "фунти", "фунтів")
+            "¥" -> if (isDec) "єни" else pluralForm(nForPlural, "єна", "єни", "єн")
+            "₩" -> if (isDec) "вони" else pluralForm(nForPlural, "вона", "вони", "вон")
+            "₿" -> if (isDec) "біткоїна" else pluralForm(nForPlural, "біткоїн", "біткоїни", "біткоїнів")
             else -> ""
         }
         return "$spokenNum $unit"
@@ -870,11 +945,15 @@ object UkrainianTextNormalizer {
     private fun decimalToWords(numStr: String): String {
         val parts = numStr.split('.', ',')
         if (parts.size != 2) return numStr
-        val whole = parts[0].toLongOrNull() ?: 0L
-        val frac = parts[1].toLongOrNull() ?: 0L
-        val wholeWords = numberToWords(whole, feminine = true)
+        val wholeLong = parts[0].toLongOrNull()
+        val fracLong = parts[1].toLongOrNull()
+        val wholeWords = if (wholeLong != null) numberToWords(wholeLong, feminine = true) else integerToWords(parts[0])
+        val wholeLabel = if (wholeLong != null) pluralForm(wholeLong, "ціла", "цілі", "цілих") else "цілих"
+        if (fracLong == null) {
+            return "$wholeWords кома ${parts[1].map { digitToWord(it) }.joinToString(" ")}"
+        }
+        val frac = fracLong
         val fracWords = numberToWords(frac, feminine = true)
-        val wholeLabel = pluralForm(whole, "ціла", "цілі", "цілих")
         val fracUnit = when (parts[1].length) {
             1 -> pluralForm(frac, "десята", "десяті", "десятих")
             2 -> pluralForm(frac, "сота", "соті", "сотих")

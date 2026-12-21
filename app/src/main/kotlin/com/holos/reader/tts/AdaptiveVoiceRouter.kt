@@ -157,29 +157,55 @@ object AdaptiveVoiceRouter {
             return listOf(VoiceSegment(VoiceRole.SYSTEM, text))
         }
 
-        // 2. Check for inline bracketed system tags (`[...]`, `【...】`, etc.)
-        val sysMatches = RE_INLINE_SYSTEM.findAll(text).filter { hasLetters(it.value) }.toList()
-        if (sysMatches.isNotEmpty()) {
-            val out = ArrayList<VoiceSegment>()
-            var cursor = 0
-            for (m in sysMatches) {
-                if (m.range.first > cursor) {
-                    val before = text.substring(cursor, m.range.first).trim()
-                    if (before.isNotEmpty()) out.addAll(segmentProseOrDialogue(before))
-                }
+        // 2. Peel any leading bracketed system tags so leading-dash / leading-quote dialogue
+        // immediately after `[Tag]` is still recognized on the remaining text (R828/R829).
+        val out = ArrayList<VoiceSegment>()
+        var rest = text
+        while (rest.isNotEmpty()) {
+            val m = RE_INLINE_SYSTEM.matchAt(rest, 0)
+            if (m != null && hasLetters(m.value)) {
                 val sysText = m.value.trim()
                 if (sysText.isNotEmpty()) out.add(VoiceSegment(VoiceRole.SYSTEM, sysText))
-                cursor = m.range.last + 1
+                rest = rest.substring(m.range.last + 1).trimStart()
+            } else {
+                break
             }
-            if (cursor < text.length) {
-                val tail = text.substring(cursor).trim()
-                if (tail.isNotEmpty()) out.addAll(segmentProseOrDialogue(tail))
-            }
-            return mergeAdjacent(out)
         }
 
-        // 3. Standard dialogue vs narrator segmentation
-        return mergeAdjacent(segmentProseOrDialogue(text))
+        // 3. Determine dialogue vs narrator boundaries on the intact remainder, then split any
+        // inline system tags inside each segment while preserving its dialogue/narrator role (R829).
+        if (rest.isNotEmpty()) {
+            val baseSegments = segmentProseOrDialogue(rest)
+            for (seg in baseSegments) {
+                if (seg.role == VoiceRole.SYSTEM) {
+                    out.add(seg)
+                } else {
+                    out.addAll(splitInlineSystemInSegment(seg))
+                }
+            }
+        }
+        return mergeAdjacent(out)
+    }
+
+    private fun splitInlineSystemInSegment(seg: VoiceSegment): List<VoiceSegment> {
+        val sysMatches = RE_INLINE_SYSTEM.findAll(seg.text).filter { hasLetters(it.value) }.toList()
+        if (sysMatches.isEmpty()) return listOf(seg)
+        val out = ArrayList<VoiceSegment>(sysMatches.size * 2 + 1)
+        var cursor = 0
+        for (m in sysMatches) {
+            if (m.range.first > cursor) {
+                val before = seg.text.substring(cursor, m.range.first).trim()
+                if (before.isNotEmpty()) out.add(VoiceSegment(seg.role, before))
+            }
+            val sysText = m.value.trim()
+            if (sysText.isNotEmpty()) out.add(VoiceSegment(VoiceRole.SYSTEM, sysText))
+            cursor = m.range.last + 1
+        }
+        if (cursor < seg.text.length) {
+            val tail = seg.text.substring(cursor).trim()
+            if (tail.isNotEmpty()) out.add(VoiceSegment(seg.role, tail))
+        }
+        return out
     }
 
     fun resolveVoice(
@@ -251,11 +277,14 @@ object AdaptiveVoiceRouter {
         RegexOption.IGNORE_CASE
     )
 
+    private fun isSingleWrappedSpan(text: String, open: Char, close: Char): Boolean =
+        text.length >= 2 && text.first() == open && text.last() == close && text.indexOf(close, 1) == text.lastIndex
+
     private fun isWholeBlockSystem(text: String): Boolean {
-        val wrappedSystem = (text.startsWith("[") && text.endsWith("]")) ||
-            (text.startsWith("【") && text.endsWith("】")) ||
-            (text.startsWith("《") && text.endsWith("》")) ||
-            (text.startsWith("『") && text.endsWith("』"))
+        val wrappedSystem = isSingleWrappedSpan(text, '[', ']') ||
+            isSingleWrappedSpan(text, '【', '】') ||
+            isSingleWrappedSpan(text, '《', '》') ||
+            isSingleWrappedSpan(text, '『', '』')
         if (wrappedSystem && hasLetters(text)) return true
         if (RE_SYSTEM_PREFIX_TAG.containsMatchIn(text)) return true
         if (text.contains('★') || text.contains('☆')) return true
@@ -411,6 +440,23 @@ object AdaptiveVoiceRouter {
         return out
     }
 
-    private fun hasLetters(s: String): Boolean = s.any { it.isLetter() }
-    private fun hasSpeakableContent(s: String): Boolean = s.any { it.isLetterOrDigit() }
+    private fun hasLetters(s: String): Boolean {
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            if (Character.isLetter(cp)) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
+
+    private fun hasSpeakableContent(s: String): Boolean {
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            if (Character.isLetterOrDigit(cp)) return true
+            i += Character.charCount(cp)
+        }
+        return false
+    }
 }
