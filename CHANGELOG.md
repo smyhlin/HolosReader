@@ -1,5 +1,24 @@
 # Changelog
 
+## v6.1.3
+
+### Ukrainian narration, adaptive voices & playback reliability
+
+- Improve Ukrainian text normalization for mixed fractions (`1½`, `2¾`), decimal ranges (`1,5–2,5`), compact dimensions (`3×4 см`), clock times before quantities, ordinals, calendar expressions, and stress-mark handling across live Play and Save Audio.
+- Fix adaptive narration role routing, live vs. offline recipe matching, Data Saver Opus/PCM block locking, Emotion Pacing active-network timeout accounting, Contextual Stress error reporting, A–B repeat edge cases, sleep timer fading, and LiteRT/ONNX fallback switching.
+- Harden private voice enrollment error diagnostics (HTTP 409/422) and exact `.pt` / NumPy custom voice validation.
+
+### EPUB parsing, footnotes, Authored Audio & reader UX
+
+- Harden EPUB container/OPF/spine/TOC parsing (explicit XML namespaces, XML comments, `<collection>` scoping, UTF-16 SMIL, soft hyphens, and footnote/backlink resolution) and fix paginated selection, highlight refresh, and TalkBack focus behavior.
+- Improve Authored Audio (SMIL) auto-advance, lock-screen seeking, clip-end stops, and listening-time accuracy.
+
+### Local audiobooks, OPDS, dictionary & sync/backup
+
+- Fix local audiobook import and playback across ZIP, MP3/ID3, M4B/MP4, and W3C manifests, including chapter offsets, missing durations, recovery after `MEDIA_ERROR_SERVER_DIED`, and scoped listening-checkpoint backup/restore.
+- Fix OPDS series grouping (Unicode NFC, multi-author disambiguation, subtitles/extras, pagination, JSON byte lengths, and exact locale matching) and local/server dictionary morphology, pagination, and vocabulary context tracking.
+- Harden Reading Sync (control-character outbox isolation, verified position-conflict display and retirement, annotation delete baselines) and portable library backup/restore (aligned 2.5M JSON value cap, unambiguous saved-view merge, transactional spine/TOC rebuild on locate/reattach, and post-commit cover restoration).
+
 ## v6.1.2
 
 ### LiteRT GPU acceleration & TTS probe
