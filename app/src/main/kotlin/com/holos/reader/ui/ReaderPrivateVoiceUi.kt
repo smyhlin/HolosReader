@@ -441,26 +441,8 @@ internal class ReaderPrivateVoiceUi(
         }, "ReaderPrivateVoice").start()
     }
 
-    private fun errorDetail(failure: Throwable, capability: ReaderVoiceEnrollment? = null): String = when ((failure as? ReaderApiException)?.httpStatus) {
-        401, 403 -> tr("Сервер відхилив доступ. Перевірте токен.", "The server denied access. Check the access token.")
-        409 -> tr("Сервер відхилив повтор або вичерпано ліміт голосів.", "The server rejected this retry or its private voice limit was reached.")
-        410 -> tr("Цей голос уже видалено. Виберіть WAV знову.", "That voice was already deleted. Pick a WAV again.")
-        413 -> tr("Файл перевищує ліміт сервера.", "The file exceeds the server’s size limit.")
-        422 -> if (capability != null) {
-            val sec = "${capability.minSeconds}–${capability.maxSeconds}"
-            val hz = "${capability.minSampleRate}–${capability.maxSampleRate} Hz"
-            tr(
-                "Потрібен справний моно WAV PCM 16 біт ($sec с, $hz).",
-                "Choose a valid 16-bit mono PCM WAV ($sec seconds, $hz).",
-            )
-        } else {
-            tr("Потрібен справний моно WAV PCM 16 біт у межах тривалості й частоти сервера.",
-                "Choose a valid 16-bit mono PCM WAV within the server’s duration and sample-rate limits.")
-        }
-        503 -> tr("Сервер обробляє інший голос. Повторіть.", "The server is processing another voice. Try again.")
-        else -> tr("Не вдалося оновити власні голоси. Перевірте сервер і повторіть.",
-            "Could not update private voices. Check the server and try again.")
-    }
+    private fun errorDetail(failure: Throwable, capability: ReaderVoiceEnrollment? = null): String =
+        formatPrivateVoiceEnrollmentError(failure, capability, isUkrainian = tr("uk", "en") == "uk")
 
     private fun notifyPickerSettingsChanged() = notify(tr(
         "Налаштування сервера змінилися. Відкрийте «Голоси» та оберіть WAV-файл ще раз.",
@@ -469,3 +451,46 @@ internal class ReaderPrivateVoiceUi(
 
     private fun notify(message: String) = Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
 }
+
+internal fun formatPrivateVoiceEnrollmentError(
+    failure: Throwable,
+    capability: ReaderVoiceEnrollment? = null,
+    isUkrainian: Boolean,
+): String {
+    fun loc(uk: String, en: String) = if (isUkrainian) uk else en
+    val apiErr = failure as? ReaderApiException
+    return when (apiErr?.httpStatus) {
+    401, 403 -> loc("Сервер відхилив доступ. Перевірте токен.", "The server denied access. Check the access token.")
+    409 -> when (apiErr.errorCode) {
+        "private_voice_limit" -> loc(
+            "Ліміт приватних голосів на цьому сервері вичерпано. Видаліть невикористаний голос або зверніться до оператора сервера за додатковим місцем.",
+            "Your private voice quota on this server is full. Review and remove an existing voice or ask the server operator for more capacity.",
+        )
+        "voice_enrollment_conflict" -> loc(
+            "Цей ключ завантаження вже використано для іншого запису. Виберіть WAV-файл ще раз, щоб почати нове завантаження.",
+            "This upload key was already used for different audio. Pick the WAV file again to start a fresh upload.",
+        )
+        else -> loc(
+            "Сервер відхилив завантаження голосу через конфлікт. Спробуйте ще раз пізніше.",
+            "The server rejected this voice upload due to a conflict. Try again later.",
+        )
+    }
+    410 -> loc("Цей голос уже видалено. Виберіть WAV знову.", "That voice was already deleted. Pick a WAV again.")
+    413 -> loc("Файл перевищує ліміт сервера.", "The file exceeds the server’s size limit.")
+    422 -> if (capability != null) {
+        val sec = "${capability.minSeconds}–${capability.maxSeconds}"
+        val hz = "${capability.minSampleRate}–${capability.maxSampleRate} Hz"
+        loc(
+            "Потрібен справний моно WAV PCM 16 біт ($sec с, $hz).",
+            "Choose a valid 16-bit mono PCM WAV ($sec seconds, $hz).",
+        )
+    } else {
+        loc("Потрібен справний моно WAV PCM 16 біт у межах тривалості й частоти сервера.",
+            "Choose a valid 16-bit mono PCM WAV within the server’s duration and sample-rate limits.")
+    }
+    503 -> loc("Сервер обробляє інший голос. Повторіть.", "The server is processing another voice. Try again.")
+    else -> loc("Не вдалося оновити власні голоси. Перевірте сервер і повторіть.",
+        "Could not update private voices. Check the server and try again.")
+    }
+}
+

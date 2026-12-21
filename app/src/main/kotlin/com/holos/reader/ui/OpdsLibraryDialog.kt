@@ -1377,7 +1377,7 @@ internal class OpdsLibraryDialog(
 
         fun applyFilter(query: String) {
             val trimmed = query.trim()
-            val filtered = filterOpdsFeedPage(feed, trimmed)
+            val filtered = filterOpdsFeedPage(feed, trimmed, isSeriesView = page.isSeriesView)
             val list = mutableListOf<RowItem>()
             if (page.groupSeries && !page.isSeriesView) {
                 groupOpdsEntries(filtered.entries).forEach { grouped ->

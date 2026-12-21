@@ -1003,13 +1003,16 @@ class TtsPlaybackController(context: Context) : AutoCloseable, ReaderPlaybackCon
             ?: "server"
         var effectiveSampleRate = if (flashSr != null) READER_FLASH_SR_RATE
             else adaptivePlan?.liveRate ?: settings.overview()?.voice?.sampleRate ?: 24000
-        fun consentStillCurrent(): Boolean =
-            settings.isAllowed(endpoint) && settings.remoteVoicePlan(endpoint) == adaptivePlan &&
+        fun consentStillCurrent(): Boolean {
+            val currentPlan = settings.remoteVoicePlan(endpoint)
+            val planMatches = if (adaptivePlan == null) currentPlan == null else adaptivePlan.matchesLivePlaybackSelection(currentPlan)
+            return settings.isAllowed(endpoint) && planMatches &&
                 settings.flashSrFor(endpoint) == flashSr && !settings.needsFlashSrChoice(endpoint) &&
                 settings.emotionFor(endpoint) == emotion && settings.emotionWasRequested(endpoint) == (emotion != null) &&
                 settings.contextualStressMatches(endpoint, contextualStress) &&
                 settings.narrationControlMatches(endpoint, narrationControl) &&
                 (emotion == null || settings.overview()?.voice?.name == primary)
+        }
 
         fun fail(error: Exception) {
             if (!isCurrent(gen, sessionCancel) || !sessionCancel.compareAndSet(false, true)) return

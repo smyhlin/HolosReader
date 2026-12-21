@@ -91,26 +91,15 @@ internal class ReaderEmotionClient(
             val transfer = header("Transfer-Encoding")
             emotionRequire(if (length == null) transfer.equals("chunked", true) else
                 transfer == null && length in 2..cap && length % 2 == 0)
-            val buffer = ByteArray(8192)
-            var trailing = 0
-            var total = 0
-            val started = System.nanoTime()
-            while (true) {
-                checkActive(cancel, mayContinue)
-                emotionRequire(System.nanoTime() - started <= 5L * 60 * 1_000_000_000L)
-                val count = input.read(buffer, trailing, buffer.size - trailing)
-                checkActive(cancel, mayContinue)
-                if (count < 0) break
-                if (count == 0) continue
-                total += count
-                emotionRequire(total <= cap && (length == null || total <= length))
-                val next = count + trailing
-                val ready = next and -2
-                if (ready != 0) { emittedPcm = true; onPcm(buffer.copyOf(ready)) }
-                trailing = next - ready
-                if (trailing != 0) buffer[0] = buffer[ready]
-            }
-            emotionRequire(total > 0 && trailing == 0 && (length == null || total == length))
+            val total = readPreparedEmotionPcmStream(
+                input = input,
+                length = length,
+                cap = cap,
+                cancel = cancel,
+                mayContinue = mayContinue,
+                onPcm = { chunk -> emittedPcm = true; onPcm(chunk) },
+            )
+            emotionRequire(total > 0 && (length == null || total == length))
             checkActive(cancel, mayContinue)
             decision
                 }
@@ -361,4 +350,45 @@ private fun readChecked(
             each(bytes, count)
         }
     }
+}
+
+/**
+ * R849: Reads chunked/fixed PCM from the prepared emotion response while excluding local
+ * playback-queue pause/backpressure time spent inside [onPcm] from the 5-minute active network budget.
+ */
+internal fun readPreparedEmotionPcmStream(
+    input: java.io.InputStream,
+    length: Int?,
+    cap: Int,
+    cancel: ReaderRequestCancellation,
+    mayContinue: () -> Boolean,
+    onPcm: (ByteArray) -> Unit,
+    nanoClock: () -> Long = System::nanoTime,
+    maxActiveNetworkNanos: Long = 5L * 60 * 1_000_000_000L,
+): Int {
+    val buffer = ByteArray(8192)
+    var trailing = 0
+    var total = 0
+    var activeNetworkNanos = 0L
+    while (true) {
+        checkActive(cancel, mayContinue)
+        emotionRequire(activeNetworkNanos <= maxActiveNetworkNanos)
+        val readStart = nanoClock()
+        val count = input.read(buffer, trailing, buffer.size - trailing)
+        val readElapsed = (nanoClock() - readStart).coerceAtLeast(0L)
+        activeNetworkNanos += readElapsed
+        checkActive(cancel, mayContinue)
+        emotionRequire(activeNetworkNanos <= maxActiveNetworkNanos)
+        if (count < 0) break
+        if (count == 0) continue
+        total += count
+        emotionRequire(total <= cap && (length == null || total <= length))
+        val next = count + trailing
+        val ready = next and -2
+        if (ready != 0) onPcm(buffer.copyOf(ready))
+        trailing = next - ready
+        if (trailing != 0) buffer[0] = buffer[ready]
+    }
+    emotionRequire(total > 0 && trailing == 0 && (length == null || total == length))
+    return total
 }
