@@ -439,6 +439,7 @@ object AnnotationsDialog {
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
 
         var currentAnn = annotation
+        var quickBaseline = ReaderSyncController.captureAnnotationEditBaseline(activity.applicationContext, db, book, annotation)
         lateinit var dialog: AlertDialog
 
         val accentBar = View(activity).apply {
@@ -480,6 +481,7 @@ object AnnotationsDialog {
                 val updated = recolorAnnotationWithSync(activity, db, prefs, book, currentAnn, newHex, onChanged)
                 if (updated != null) {
                     currentAnn = updated
+                    quickBaseline = ReaderSyncController.captureAnnotationEditBaseline(activity.applicationContext, db, book, updated)
                     (accentBar.background as? GradientDrawable)?.setColor(currentAnn.color().fillArgb or 0xFF000000.toInt())
                 }
             }
@@ -563,7 +565,7 @@ object AnnotationsDialog {
                     destructive = true,
                 ) {
                     dialog.dismiss()
-                    deleteAnnotationWithSync(activity, db, prefs, book, currentAnn, onChanged)
+                    deleteAnnotationWithSync(activity, db, prefs, book, currentAnn, existingBaseline = quickBaseline, onChanged = onChanged)
                 },
             )
         }
@@ -687,7 +689,7 @@ object AnnotationsDialog {
                 }
             },
             onDelete = {
-                deleteAnnotationWithSync(activity, db, prefs, book, ann, onChanged)
+                deleteAnnotationWithSync(activity, db, prefs, book, ann, existingBaseline = baseline, onChanged = onChanged)
             },
         )
     }
@@ -698,10 +700,11 @@ object AnnotationsDialog {
         prefs: ReaderPreferences,
         book: BookRecord,
         ann: BookAnnotation,
+        existingBaseline: com.holos.reader.remote.AnnotationEditBaseline? = null,
         onChanged: () -> Unit,
     ) {
         fun tr(uk: String, en: String) = AppStrings.t(activity, uk, en)
-        val baseline = ReaderSyncController.captureAnnotationEditBaseline(activity.applicationContext, db, book, ann)
+        val baseline = existingBaseline ?: ReaderSyncController.captureAnnotationEditBaseline(activity.applicationContext, db, book, ann)
         when (val res = ReaderSyncController.deleteAnnotationEdit(activity.applicationContext, db, book, baseline)) {
             is AnnotationEditResult.Deleted -> {
                 onChanged()
@@ -726,11 +729,16 @@ object AnnotationsDialog {
         }
     }
 
-    internal fun listSyncConflicts(db: BookDatabase, bookId: String? = null): List<SyncConflictRecord> =
-        SyncConflictPresentation.filterReviewableConflicts(
-            SyncLocalStore.listUnresolvedConflicts(db.readableDatabase),
+    internal fun listSyncConflicts(db: BookDatabase, bookId: String? = null): List<SyncConflictRecord> {
+        val sqlite = db.readableDatabase
+        return SyncConflictPresentation.filterReviewableConflicts(
+            SyncLocalStore.listUnresolvedConflicts(sqlite),
             bookId = bookId,
+            currentPositionRevision = { _, syncId, scope ->
+                SyncLocalStore.getPositionRevisionForSyncId(sqlite, syncId, scope)
+            },
         )
+    }
 
     @SuppressLint("SetTextI18n")
     internal fun showSyncConflictsDialog(
@@ -857,8 +865,16 @@ object AnnotationsDialog {
                         val local = SyncWireCodec.parseJsonObject(conflict.localJson).orEmpty()
                         localOp = SyncOp.fromWire(local["op"] as? String) ?: SyncOp.UPSERT
                         localText = describeChange(conflict.entityType, local)
-                        remoteText = if (noRemoteEntry) tr("[Запису на сервері немає]", "[No entry on server]")
-                            else describeChange(conflict.entityType, remote)
+                        val resolvedPosDisplay = if (!noRemoteEntry && conflict.entityType == SyncEntityType.POSITION) {
+                            ReaderSyncController.positionConflictDisplayInfo(appContext, db, conflict)?.let { info ->
+                                SyncConflictPresentation.formatPositionRemoteDisplay(info, tr("uk", "en") == "uk")
+                            }
+                        } else null
+                        remoteText = when {
+                            noRemoteEntry -> tr("[Запису на сервері немає]", "[No entry on server]")
+                            resolvedPosDisplay != null -> resolvedPosDisplay
+                            else -> describeChange(conflict.entityType, remote)
+                        }
                     }
                     card.addView(textView(tr("Ваша версія:", "Your edit:") + "\n$localText", selectable = true))
                     card.addView(textView(

@@ -547,6 +547,15 @@ object ReaderSyncController {
         return ReaderSyncCoordinator.forContext(context, db, target).conflictResolutions(conflict)
     }
 
+    internal fun positionConflictDisplayInfo(
+        context: Context,
+        db: BookDatabase,
+        conflict: SyncConflictRecord,
+    ): SyncPositionConflictDisplayInfo? {
+        val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return null
+        return ReaderSyncCoordinator.forContext(context, db, target).positionConflictDisplayInfo(conflict)
+    }
+
     internal fun annotationConflict(context: Context, db: BookDatabase, annotation: BookAnnotation): SyncAnnotationConflictView? {
         val target = ReaderSyncCoordinator.verifiedDestination(context) ?: return null
         val sqlite = db.readableDatabase

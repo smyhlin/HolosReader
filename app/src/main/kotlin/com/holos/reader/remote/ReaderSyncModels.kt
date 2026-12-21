@@ -156,6 +156,12 @@ class SyncPayloadTooLargeException(
     val maxBytes: Int = SyncWireCodec.MAX_SYNC_EVENT_PAYLOAD_UTF8_BYTES,
 ) : IllegalArgumentException("Sync payload ($payloadBytes UTF-8 bytes) exceeds server limit ($maxBytes bytes)")
 
+data class SyncPositionConflictDisplayInfo(
+    val resolvedSpineIndex: Int,
+    val resolvedBlockIndex: Int,
+    val isDifferentEdition: Boolean,
+)
+
 data class SyncAnnotationConflictView(
     val conflict: SyncConflictRecord,
     val localOp: SyncOp,
@@ -182,15 +188,26 @@ object SyncConflictPresentation {
     fun filterReviewableConflicts(
         conflicts: List<SyncConflictRecord>,
         bookId: String? = null,
+        currentPositionRevision: ((bookId: String, syncId: String, scope: String) -> Long)? = null,
     ): List<SyncConflictRecord> {
         val eligible = conflicts.filter { conflict ->
-            if (bookId == null) {
+            val include = if (bookId == null) {
                 conflict.entityType == SyncEntityType.ANNOTATION ||
                     conflict.entityType == SyncEntityType.POSITION ||
                     conflict.blocksPush
             } else {
                 conflict.entityType == SyncEntityType.ANNOTATION && conflict.bookId == bookId
             }
+            if (!include) return@filter false
+            // R837: Exclude non-blocking POSITION conflicts superseded by a newer applied revision.
+            if (conflict.entityType == SyncEntityType.POSITION &&
+                !conflict.blocksPush &&
+                currentPositionRevision != null &&
+                conflict.serverRevision < currentPositionRevision(conflict.bookId, conflict.syncId, conflict.destinationScope)
+            ) {
+                return@filter false
+            }
+            true
         }
         val latestIdByKey = HashMap<Triple<SyncEntityType, String, String>, Long>()
         for (c in eligible) {
@@ -201,6 +218,19 @@ object SyncConflictPresentation {
         return eligible.filter { c ->
             latestIdByKey[Triple(c.entityType, c.syncId, c.destinationScope)] == c.id
         }
+    }
+
+    /** R836: Formats the verified local destination of a reading-position conflict. */
+    fun formatPositionRemoteDisplay(
+        info: SyncPositionConflictDisplayInfo,
+        isUkrainian: Boolean,
+    ): String {
+        val chapter = info.resolvedSpineIndex + 1
+        val block = info.resolvedBlockIndex + 1
+        val base = if (isUkrainian) "Розділ $chapter, блок $block" else "Chapter $chapter, block $block"
+        if (!info.isDifferentEdition) return base
+        val note = if (isUkrainian) "(зіставлено з іншого видання)" else "(matched from another edition)"
+        return "$base\n$note"
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -301,6 +331,28 @@ object SyncWireCodec {
      * containing `|` uses length-prefixed `work2:<tLen>:<title>|<aLen>:<author>` so title/author
      * boundaries never collide, and oversized strings truncate on a safe boundary with a SHA-256 suffix.
      */
+    internal fun hasControlChars(value: String): Boolean =
+        value.any { it < ' ' || it == '\u007F' }
+
+    private fun stripControlChars(value: String): String =
+        buildString(value.length) {
+            for (ch in value) {
+                if (ch < ' ' || ch == '\u007F') append(' ') else append(ch)
+            }
+        }.trim().replace(Regex("\\s+"), " ")
+
+    /**
+     * R824: Sanitizes a persisted non-printable editionGroupId into a collision-resistant
+     * printable identifier within the 256-byte UTF-8 sync wire limit.
+     */
+    internal fun sanitizePersistedEditionGroupId(raw: String): String {
+        if (!hasControlChars(raw)) return raw
+        val cleaned = stripControlChars(raw)
+        val suffix = "#ctl:" + sha256Hex(raw).take(12)
+        val budget = MAX_EDITION_GROUP_UTF8_BYTES - suffix.length
+        return cleaned.substring(0, utf8PrefixEnd(cleaned, budget)) + suffix
+    }
+
     fun editionGroupId(title: String, author: String): String {
         val normTitle = Normalizer.normalize(title, Normalizer.Form.NFC)
             .trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
@@ -354,15 +406,27 @@ object SyncWireCodec {
     }
 
     private fun formatBoundedEditionGroupId(normTitle: String, normAuthor: String): String {
-        val full = if ('|' in normTitle || '|' in normAuthor) {
+        val rawFull = if ('|' in normTitle || '|' in normAuthor) {
             "work2:${normTitle.length}:$normTitle|${normAuthor.length}:$normAuthor"
         } else {
             "work:$normTitle|$normAuthor"
         }
-        if (utf8PrefixEnd(full, MAX_EDITION_GROUP_UTF8_BYTES) == full.length) return full
-        val hashSuffix = "#" + sha256Hex(full).take(16)
+        if (hasControlChars(rawFull)) {
+            val cleanTitle = stripControlChars(normTitle)
+            val cleanAuthor = stripControlChars(normAuthor)
+            val cleanFull = if ('|' in cleanTitle || '|' in cleanAuthor) {
+                "work2:${cleanTitle.length}:$cleanTitle|${cleanAuthor.length}:$cleanAuthor"
+            } else {
+                "work:$cleanTitle|$cleanAuthor"
+            }
+            val ctlSuffix = "#ctl:" + sha256Hex(rawFull).take(12)
+            val budget = MAX_EDITION_GROUP_UTF8_BYTES - ctlSuffix.length
+            return cleanFull.substring(0, utf8PrefixEnd(cleanFull, budget)) + ctlSuffix
+        }
+        if (utf8PrefixEnd(rawFull, MAX_EDITION_GROUP_UTF8_BYTES) == rawFull.length) return rawFull
+        val hashSuffix = "#" + sha256Hex(rawFull).take(16)
         val budget = MAX_EDITION_GROUP_UTF8_BYTES - hashSuffix.length
-        return full.substring(0, utf8PrefixEnd(full, budget)) + hashSuffix
+        return rawFull.substring(0, utf8PrefixEnd(rawFull, budget)) + hashSuffix
     }
 
     private fun utf8PrefixEnd(value: String, budget: Int): Int {

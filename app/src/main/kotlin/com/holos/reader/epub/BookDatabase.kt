@@ -267,6 +267,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     internal fun booksDirectory(): File = booksDir
+    internal fun applicationContext(): Context = appCtx
 
     fun createBackupStore(prefs: com.holos.reader.tts.ReaderPreferences): LibraryBackupStore =
         SqliteLibraryBackupStore(this, prefs)
@@ -369,6 +370,8 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
                         "id=?",
                         arrayOf(bookId),
                     ) == 1) { "Не вдалося оновити запис книги" }
+                    // R879: Rebuild spine and TOC navigation when locating a detached EPUB.
+                    replaceSpineAndToc(db, bookId, meta)
                     checkImportCancelled()
                     check(staged.renameTo(dest)) { "Не вдалося прив’язати файл книги" }
                     installed = true
@@ -940,7 +943,7 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
         return getBook(id)
     }
 
-    private fun restoreMissingCover(book: BookRecord, epubFile: File, parsed: ParsedEpubMeta? = null): BookRecord {
+    internal fun restoreMissingCover(book: BookRecord, epubFile: File, parsed: ParsedEpubMeta? = null): BookRecord {
         if (getCoverFile(book) != null) return book
         val meta = parsed ?: try {
             EpubStreamingParser.parsePackage(epubFile)
@@ -1037,18 +1040,46 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
             val attached = matches.firstOrNull { !isDetached(it) } ?: findLegacyEpubMatch(sha256, stagedFile.length())
             attached?.let { healthy ->
                 stagedFile.delete()
-                val book = if (healthy.coverFileName == null) healthy else restoreMissingCover(healthy, getBookFile(healthy))
+                // R880: Repair missing covers even when cover_file is null (e.g. after portable backup restore).
+                val book = restoreMissingCover(healthy, getBookFile(healthy))
                 return ImportedBook(book, ImportStatus.DUPLICATE)
             }
             matches.firstOrNull { isDetached(it) }?.let { detached ->
                 checkImportCancelled()
+                val meta = try {
+                    EpubStreamingParser.parsePackage(stagedFile).also {
+                        require(it.spine.isNotEmpty()) { "EPUB не містить жодного розділу" }
+                    }
+                } catch (e: Exception) {
+                    stagedFile.delete()
+                    throw e
+                }
                 val dest = getBookFile(detached)
                 dest.parentFile?.mkdirs()
-                if (!stagedFile.renameTo(dest)) {
-                    stagedFile.delete()
-                    error("Не вдалося відновити файл книги")
+                val db = writableDatabase
+                db.beginTransaction()
+                var installed = false
+                var successful = false
+                var committed = false
+                try {
+                    // R879: Commit rebuilt spine + TOC atomically with reattaching the EPUB file.
+                    replaceSpineAndToc(db, detached.id, meta)
+                    checkImportCancelled()
+                    check(stagedFile.renameTo(dest)) { "Не вдалося відновити файл книги" }
+                    installed = true
+                    checkImportCancelled()
+                    db.setTransactionSuccessful()
+                    successful = true
+                } finally {
+                    try {
+                        db.endTransaction()
+                        committed = successful
+                    } finally {
+                        if (installed && !committed) dest.delete()
+                    }
                 }
-                return ImportedBook(restoreMissingCover(detached, dest), ImportStatus.REATTACHED)
+                val refreshed = getBook(detached.id) ?: detached.copy(chapterCount = meta.spine.size)
+                return ImportedBook(restoreMissingCover(refreshed, dest, meta), ImportStatus.REATTACHED)
             }
         }
 
@@ -1354,12 +1385,70 @@ class BookDatabase(context: Context) : SQLiteOpenHelper(
      * require every indexed row to match its generated counterpart before changing any title.
      * This touches the TOC label only and leaves navigation, progress and audio identities intact.
      */
+    /** R879: Shared transactional spine + TOC index replacement for import, locate, and repair. */
+    private fun replaceSpineAndToc(db: SQLiteDatabase, bookId: String, meta: ParsedEpubMeta) {
+        db.delete("spine", "book_id=?", arrayOf(bookId))
+        meta.spine.forEach { sp ->
+            db.insertOrThrow("spine", null, ContentValues().apply {
+                put("book_id", bookId)
+                put("idx", sp.index)
+                put("item_id", sp.id)
+                put("href", sp.href)
+                put("media_type", sp.mediaType)
+                put("linear", if (sp.linear) 1 else 0)
+            })
+        }
+        db.delete("toc", "book_id=?", arrayOf(bookId))
+        meta.toc.forEachIndexed { ord, t ->
+            db.insertOrThrow("toc", null, ContentValues().apply {
+                put("book_id", bookId)
+                put("ord", ord)
+                put("title", t.title)
+                put("href", t.href)
+                put("spine_idx", t.spineIndex)
+                put("depth", t.depth)
+                if (t.fragment != null) put("fragment", t.fragment)
+            })
+        }
+        db.update(
+            "books",
+            ContentValues().apply {
+                put("chapter_count", meta.spine.size)
+                put("parser_version", CURRENT_PARSER_VERSION)
+            },
+            "id=?",
+            arrayOf(bookId),
+        )
+    }
+
     internal fun reconcileTocTitles(book: BookRecord) {
-        if (book.parserVersion >= CURRENT_PARSER_VERSION) return
+        val hasTocRows = readableDatabase.rawQuery(
+            "SELECT 1 FROM toc WHERE book_id=? LIMIT 1",
+            arrayOf(book.id),
+        ).use { it.moveToFirst() }
+        if (book.parserVersion >= CURRENT_PARSER_VERSION && hasTocRows) return
         synchronized(importIndexLock) {
             val latest = getBook(book.id) ?: return
-            if (latest.parserVersion >= CURRENT_PARSER_VERSION || isDetached(latest)) return
+            if (isDetached(latest)) return
             val db = writableDatabase
+            val latestHasToc = db.rawQuery(
+                "SELECT 1 FROM toc WHERE book_id=? LIMIT 1",
+                arrayOf(latest.id),
+            ).use { it.moveToFirst() }
+            if (!latestHasToc) {
+                val meta = runCatching { EpubStreamingParser.parsePackage(getBookFile(latest)) }.getOrNull()
+                if (meta != null && meta.spine.isNotEmpty() && meta.toc.isNotEmpty()) {
+                    db.beginTransaction()
+                    try {
+                        replaceSpineAndToc(db, latest.id, meta)
+                        db.setTransactionSuccessful()
+                    } finally {
+                        db.endTransaction()
+                    }
+                    return
+                }
+            }
+            if (latest.parserVersion >= CURRENT_PARSER_VERSION) return
             val mightBeGenerated = db.rawQuery(
                 "SELECT 1 FROM toc WHERE book_id=? AND ord=0 AND title='Розділ 1' AND spine_idx=0 AND depth=0",
                 arrayOf(latest.id),

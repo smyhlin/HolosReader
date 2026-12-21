@@ -106,6 +106,18 @@ data class BackupBookEntry(
     val spineHrefs: List<String> = emptyList(),
     val sourceSha256: String? = null,
     val sourceCharset: String? = null,
+    val audiobookCheckpoint: BackupAudiobookCheckpoint? = null,
+)
+
+/** R877: Scoped millisecond listening checkpoint for imported local audiobooks. */
+data class BackupAudiobookCheckpoint(
+    val globalPositionMs: Long,
+    val chapterIndex: Int = 0,
+    val trackIndex: Int = 0,
+    val trackLocalMs: Long = -1L,
+    val playbackSpeed: Float = 1.0f,
+    val updatedAtMs: Long = 0L,
+    val completed: Boolean = false,
 )
 
 data class BackupBookmarkEntry(
@@ -294,6 +306,8 @@ interface LibraryBackupTxn {
     fun upsertUserMetadata(meta: BookUserMetadata) {}
     fun listSavedViews(): List<SavedLibraryView> = emptyList()
     fun upsertSavedView(view: SavedLibraryView) {}
+    /** R877: Stage remapped audiobook listening checkpoints to apply only after commit. */
+    fun stageAudiobookCheckpoints(checkpoints: Map<String, BackupAudiobookCheckpoint>, replaceMode: Boolean) {}
 }
 
 interface LibraryBackupStore {
@@ -337,7 +351,8 @@ object PortableLibraryBackup {
     // Each v2 publication contributes an object and three values. Reserve space
     // for the manifest header, counts, exclusions and optional extension fields.
     private const val MAX_MANIFEST_JSON_VALUES = 4 * MAX_INCLUDED_PUBLICATIONS + 256
-    private const val MAX_BACKUP_JSON_VALUES = 500_000
+    // R876: Align JSON value cap with the 16 MiB uncompressed payload cap so valid large libraries round-trip.
+    internal const val MAX_BACKUP_JSON_VALUES = 2_500_000
     private const val MAX_EPUB_BYTES = 256 * 1024 * 1024
     private const val STREAM_BUFFER_BYTES = 64 * 1024
     val DOCUMENTED_EXCLUSIONS: List<String> = listOf(
@@ -464,6 +479,15 @@ object PortableLibraryBackup {
         if (payloadBytes.size > MAX_JSON_BYTES) {
             throw IllegalArgumentException(
                 "Backup metadata (${payloadBytes.size} bytes) exceeds the ${MAX_JSON_BYTES / (1024 * 1024)} MiB restore limit.",
+            )
+        }
+        // R876: Enforce the same JSON value cap at export time before writing any ZIP bytes.
+        try {
+            BoundedJson(payloadJson, maxValues = MAX_BACKUP_JSON_VALUES).read()
+        } catch (e: BackupValidationException) {
+            throw IllegalArgumentException(
+                "Backup metadata exceeds the $MAX_BACKUP_JSON_VALUES JSON value restore limit.",
+                e,
             )
         }
         val payloadSha = sha256Hex(payloadBytes)
@@ -609,6 +633,7 @@ object PortableLibraryBackup {
             if (isCancelled()) throw BackupCancelledException()
             val idMap = HashMap<String, String>()
             val shaMap = HashMap<String, String>()
+            val remappedAudiobookCheckpoints = LinkedHashMap<String, BackupAudiobookCheckpoint>()
             val restoreZip = try {
                 ZipFile(archiveFile)
             } catch (e: Exception) {
@@ -659,6 +684,9 @@ object PortableLibraryBackup {
                     idMap[incoming.id] = targetId
                     if (!incoming.contentSha256.isNullOrBlank()) {
                         shaMap[incoming.contentSha256.lowercase(Locale.US)] = targetId
+                    }
+                    incoming.audiobookCheckpoint?.let { cp ->
+                        remappedAudiobookCheckpoints[targetId] = cp
                     }
                 }
             }
@@ -915,16 +943,38 @@ object PortableLibraryBackup {
                 }
             }
 
-            // Restore saved library views (#191)
+            // Restore saved library views (#191, R878)
             val existingViews = if (mode == RestoreMode.MERGE) txn.listSavedViews() else emptyList()
             val existingViewsById = existingViews.associateBy { it.id }
-            val existingViewsByName = existingViews.associateBy { it.name.trim().lowercase(Locale.ROOT) }
+            // R878: Reserve exact ID matches across the batch before falling back to an
+            // unambiguous 1-to-1 unmatched name match so a renamed view cannot hijack another ID.
+            val reservedLocalIds = if (mode == RestoreMode.MERGE) {
+                parsed.savedViews.mapNotNull { existingViewsById[it.id]?.id }.toMutableSet()
+            } else {
+                mutableSetOf()
+            }
+            val unmatchedByName = if (mode == RestoreMode.MERGE) {
+                existingViews
+                    .filter { it.id !in reservedLocalIds }
+                    .groupBy { it.name.trim().lowercase(Locale.ROOT) }
+            } else {
+                emptyMap()
+            }
             for (sv in parsed.savedViews) {
                 if (isCancelled()) throw BackupCancelledException()
                 val mappedColId = sv.collectionId?.let { collectionIdMap[it] ?: it }
                 val remapped = sv.copy(collectionId = mappedColId)
                 val match = if (mode == RestoreMode.MERGE) {
-                    existingViewsById[sv.id] ?: existingViewsByName[sv.name.trim().lowercase(Locale.ROOT)]
+                    existingViewsById[sv.id] ?: run {
+                        val candidates = unmatchedByName[sv.name.trim().lowercase(Locale.ROOT)]
+                            .orEmpty()
+                            .filter { it.id !in reservedLocalIds }
+                        if (candidates.size == 1) {
+                            candidates[0].also { reservedLocalIds.add(it.id) }
+                        } else {
+                            null
+                        }
+                    }
                 } else null
                 if (match == null || mode == RestoreMode.REPLACE) {
                     txn.upsertSavedView(remapped)
@@ -940,6 +990,9 @@ object PortableLibraryBackup {
             }
 
             if (isCancelled()) throw BackupCancelledException()
+            if (remappedAudiobookCheckpoints.isNotEmpty() || mode == RestoreMode.REPLACE) {
+                txn.stageAudiobookCheckpoints(remappedAudiobookCheckpoints, replaceMode = mode == RestoreMode.REPLACE)
+            }
             if (restorePreferences && parsed.preferences.isNotEmpty()) {
                 txn.stageSafePreferences(parsed.preferences)
             }
@@ -1363,6 +1416,27 @@ object PortableLibraryBackup {
             spineHrefs = (m["spineHrefs"] as? List<Any?>)?.mapNotNull { it as? String } ?: emptyList(),
             sourceSha256 = (m["sourceSha256"] as? String)?.takeIf { it.isNotBlank() },
             sourceCharset = normalizeSourceCharset(m["sourceCharset"] as? String),
+            audiobookCheckpoint = parseAudiobookCheckpoint(m["audiobookCheckpoint"] as? Map<String, Any?>),
+        )
+    }
+
+    private fun parseAudiobookCheckpoint(raw: Map<String, Any?>?): BackupAudiobookCheckpoint? {
+        if (raw == null) return null
+        val globalPos = (raw["globalPositionMs"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: return null
+        val chapterIdx = (raw["chapterIndex"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
+        val trackIdx = (raw["trackIndex"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
+        val trackLocalMs = (raw["trackLocalMs"] as? Number)?.toLong() ?: -1L
+        val speed = (raw["playbackSpeed"] as? Number)?.toFloat()?.takeIf { it.isFinite() && it > 0f } ?: 1.0f
+        val updatedAtMs = (raw["updatedAtMs"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+        val completed = raw["completed"] as? Boolean ?: false
+        return BackupAudiobookCheckpoint(
+            globalPositionMs = globalPos,
+            chapterIndex = chapterIdx,
+            trackIndex = trackIdx,
+            trackLocalMs = trackLocalMs,
+            playbackSpeed = speed,
+            updatedAtMs = updatedAtMs,
+            completed = completed,
         )
     }
 
@@ -1565,6 +1639,17 @@ object PortableLibraryBackup {
             if (!b.sourceSha256.isNullOrBlank()) append(", \"sourceSha256\": ").append(jStr(b.sourceSha256))
             normalizeSourceCharset(b.sourceCharset)?.let { cs ->
                 append(", \"sourceCharset\": ").append(jStr(cs))
+            }
+            b.audiobookCheckpoint?.let { cp ->
+                append(", \"audiobookCheckpoint\": {")
+                append("\"globalPositionMs\": ").append(cp.globalPositionMs.coerceAtLeast(0L))
+                append(", \"chapterIndex\": ").append(cp.chapterIndex.coerceAtLeast(0))
+                append(", \"trackIndex\": ").append(cp.trackIndex.coerceAtLeast(0))
+                append(", \"trackLocalMs\": ").append(cp.trackLocalMs)
+                append(", \"playbackSpeed\": ").append(cp.playbackSpeed)
+                append(", \"updatedAtMs\": ").append(cp.updatedAtMs.coerceAtLeast(0L))
+                append(", \"completed\": ").append(cp.completed)
+                append("}")
             }
             append("}")
         }

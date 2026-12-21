@@ -78,6 +78,13 @@ internal interface AudiobookStatePersistence {
     fun save(state: AudiobookPlaybackState, syncCommit: Boolean)
 }
 
+/** R877: Restored database progress used when a legacy backup has no millisecond checkpoint. */
+data class AudiobookFallbackProgress(
+    val chapterIndex: Int,
+    val globalSeconds: Int,
+    val completed: Boolean = false,
+)
+
 internal fun interface AudiobookProgressRecorder {
     fun record(
         bookId: String,
@@ -278,6 +285,7 @@ class LocalAudiobookPlaybackController internal constructor(
     private val elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
     private val trackingEnabledProvider: () -> Boolean = { true },
+    private val fallbackProgressProvider: () -> AudiobookFallbackProgress? = { null },
 ) : MediaPlaybackController {
 
     constructor(
@@ -316,6 +324,17 @@ class LocalAudiobookPlaybackController internal constructor(
             } catch (_: Throwable) {
                 true
             }
+        },
+        fallbackProgressProvider = {
+            runCatching {
+                db.getBook(bookId)?.let { rec ->
+                    AudiobookFallbackProgress(
+                        chapterIndex = rec.lastChapterIndex,
+                        globalSeconds = rec.lastBlockIndex,
+                        completed = rec.status == com.holos.reader.epub.ReadingStatus.FINISHED,
+                    )
+                }
+            }.getOrNull()
         },
     )
 
@@ -456,19 +475,60 @@ class LocalAudiobookPlaybackController internal constructor(
                 }
             }
         } else {
-            val firstPlayable = manifest.tracks.indexOfFirst { !it.missing }.coerceAtLeast(0)
-            currentTrackIndex = firstPlayable
-            currentTrackLocalMs = 0L
-            val starts = AudiobookTimeline.trackGlobalStarts(manifest.tracks)
-            currentGlobalPositionMs = starts.getOrElse(firstPlayable) { 0L }
-            currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
-                manifest.chapters,
-                firstPlayable,
-                0L,
-                currentGlobalPositionMs,
-            )
-            completedAtEnd = false
-            currentSpeed = 1.0f
+            val fb = fallbackProgressProvider()?.takeIf {
+                it.globalSeconds > 0 || it.chapterIndex > 0 || it.completed
+            }
+            var recovered = false
+            if (fb != null) {
+                val chapterHint = fb.chapterIndex.takeIf { it in manifest.chapters.indices }
+                val targetChapter = chapterHint?.let { manifest.chapters[it] }
+                val precedingKnown = if (targetChapter != null) {
+                    (0 until targetChapter.trackIndex).all { idx ->
+                        val t = manifest.tracks.getOrNull(idx)
+                        t != null && (t.missing || t.durationMs > 0L)
+                    }
+                } else {
+                    manifest.tracks.all { it.missing || it.durationMs > 0L }
+                }
+                val resolved = when {
+                    fb.globalSeconds > 0 && precedingKnown -> {
+                        AudiobookTimeline.resolveTarget(manifest, fb.globalSeconds.toLong() * 1000L)
+                    }
+                    targetChapter != null -> {
+                        AudiobookTimeline.resolveTrackTarget(
+                            manifest = manifest,
+                            trackIndex = targetChapter.trackIndex,
+                            trackLocalMs = targetChapter.startMs.coerceAtLeast(0L),
+                            chapterIndexHint = chapterHint,
+                        )
+                    }
+                    else -> null
+                }
+                if (resolved != null) {
+                    currentTrackIndex = resolved.trackIndex
+                    currentTrackLocalMs = resolved.trackLocalMs
+                    currentGlobalPositionMs = resolved.globalPositionMs
+                    currentChapterIndex = resolved.chapterIndex
+                    completedAtEnd = fb.completed
+                    currentSpeed = 1.0f
+                    recovered = true
+                }
+            }
+            if (!recovered) {
+                val firstPlayable = manifest.tracks.indexOfFirst { !it.missing }.coerceAtLeast(0)
+                currentTrackIndex = firstPlayable
+                currentTrackLocalMs = 0L
+                val starts = AudiobookTimeline.trackGlobalStarts(manifest.tracks)
+                currentGlobalPositionMs = starts.getOrElse(firstPlayable) { 0L }
+                currentChapterIndex = AudiobookTimeline.chapterIndexAtPosition(
+                    manifest.chapters,
+                    firstPlayable,
+                    0L,
+                    currentGlobalPositionMs,
+                )
+                completedAtEnd = false
+                currentSpeed = 1.0f
+            }
         }
         notifyListener()
         return currentState()
