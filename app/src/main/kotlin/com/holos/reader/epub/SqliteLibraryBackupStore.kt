@@ -5,6 +5,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import com.holos.reader.audiobook.AudiobookPlaybackState
+import com.holos.reader.audiobook.LocalAudiobookStateStore
 import com.holos.reader.remote.SyncEntityType
 import com.holos.reader.tts.ReaderPreferences
 import org.json.JSONArray
@@ -51,7 +53,19 @@ class SqliteLibraryBackupStore internal constructor(
 
     override fun snapshotBooks(): List<BackupBookEntry> {
         val books = bookDb.listBooks(searchQuery = "", sortBy = "RECENT", statusFilter = "ALL")
+        val audiobookStore = runCatching { LocalAudiobookStateStore(bookDb.applicationContext()) }.getOrNull()
         return books.map { b ->
+            val abCp = audiobookStore?.load(b.id)?.let { st ->
+                BackupAudiobookCheckpoint(
+                    globalPositionMs = st.globalPositionMs,
+                    chapterIndex = st.chapterIndex,
+                    trackIndex = st.trackIndex,
+                    trackLocalMs = st.trackLocalMs,
+                    playbackSpeed = st.playbackSpeed,
+                    updatedAtMs = st.updatedAtMs,
+                    completed = st.completed,
+                )
+            }
             BackupBookEntry(
                 id = b.id,
                 contentSha256 = b.contentSha256,
@@ -71,6 +85,7 @@ class SqliteLibraryBackupStore internal constructor(
                 spineHrefs = bookDb.getAllSpineHrefs(b.id),
                 sourceSha256 = b.sourceSha256,
                 sourceCharset = b.sourceCharset?.let { TxtImporter.resolveCanonicalCharset(it) ?: it },
+                audiobookCheckpoint = abCp,
             )
         }
     }
@@ -236,14 +251,19 @@ class SqliteLibraryBackupStore internal constructor(
         val stageFiles = ArrayList<File>()
         val createdGenFiles = ArrayList<File>()
         val allocatedNames = HashSet<String>()
+        val pendingCoverRepairs = ArrayList<Triple<String, File, ParsedEpubMeta?>>()
+        var pendingAudiobookCheckpoints: Pair<Map<String, BackupAudiobookCheckpoint>, Boolean>? = null
+        var preTxnBookIds: Set<String> = emptySet()
         var markedSuccessful = false
 
         db.beginTransaction()
         try {
             ensureStateTable(db)
             val preTxnFileNames = queryReferencedFileNames(db)
-            val txn = SqliteTxn(db, booksDir, genId, stageFiles, createdGenFiles, allocatedNames, faultHook)
+            preTxnBookIds = queryAllBookIds(db)
+            val txn = SqliteTxn(db, booksDir, genId, stageFiles, createdGenFiles, allocatedNames, pendingCoverRepairs, faultHook)
             block(txn)
+            pendingAudiobookCheckpoints = txn.pendingAudiobookCheckpoints
 
             val postTxnFileNames = queryReferencedFileNames(db)
             val superseded = (preTxnFileNames - postTxnFileNames).sorted()
@@ -281,6 +301,45 @@ class SqliteLibraryBackupStore internal constructor(
         }
         faultHook.afterSqliteCommitBeforePostCommit()
         prefsCommittedByLastTransaction = finalizeCommittedRestore(db, booksDir, prefs, faultHook)
+        // R880: Idempotently extract embedded covers after commit for verified restored publications.
+        for ((bookId, dest, meta) in pendingCoverRepairs) {
+            runCatching {
+                val current = bookDb.getBook(bookId)
+                if (current != null && current.fileName == dest.name && dest.exists()) {
+                    bookDb.restoreMissingCover(current, dest, meta)
+                }
+            }
+        }
+        // R877: Apply staged audiobook checkpoints only after SQLite commit.
+        pendingAudiobookCheckpoints?.let { (checkpoints, replaceMode) ->
+            runCatching {
+                val abStore = LocalAudiobookStateStore(bookDb.applicationContext())
+                if (replaceMode) {
+                    val allIds = preTxnBookIds + queryAllBookIds(db)
+                    for (id in allIds) {
+                        if (id !in checkpoints) abStore.clear(id)
+                    }
+                }
+                for ((bookId, cp) in checkpoints) {
+                    val existing = if (replaceMode) null else abStore.load(bookId)
+                    if (existing == null || cp.updatedAtMs > existing.updatedAtMs) {
+                        abStore.save(
+                            AudiobookPlaybackState(
+                                bookId = bookId,
+                                globalPositionMs = cp.globalPositionMs,
+                                chapterIndex = cp.chapterIndex,
+                                trackIndex = cp.trackIndex,
+                                playbackSpeed = cp.playbackSpeed,
+                                updatedAtMs = cp.updatedAtMs,
+                                trackLocalMs = cp.trackLocalMs,
+                                completed = cp.completed,
+                            ),
+                            syncCommit = true,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     override fun applySafePreferences(prefs: Map<String, Any>) {
@@ -299,10 +358,12 @@ class SqliteLibraryBackupStore internal constructor(
         private val stageFiles: MutableList<File>,
         private val createdGenFiles: MutableList<File>,
         private val allocatedNames: MutableSet<String>,
+        private val pendingCoverRepairs: MutableList<Triple<String, File, ParsedEpubMeta?>>,
         private val faultHook: RestoreFaultHook,
     ) : LibraryBackupTxn {
 
         var pendingPrefsJson: String? = null
+        var pendingAudiobookCheckpoints: Pair<Map<String, BackupAudiobookCheckpoint>, Boolean>? = null
             private set
 
         override fun clearAllData() {
@@ -458,6 +519,7 @@ class SqliteLibraryBackupStore internal constructor(
                     put("chapter_count", meta.spine.size)
                 }, "id=?", arrayOf(bookId))
             }
+            pendingCoverRepairs.add(Triple(bookId, dest, meta))
         }
 
         override fun stageSafePreferences(prefs: Map<String, Any>) {
@@ -465,6 +527,10 @@ class SqliteLibraryBackupStore internal constructor(
             if (safe.isNotEmpty()) {
                 pendingPrefsJson = PortableLibraryBackup.serializeSafePreferencesJson(safe)
             }
+        }
+
+        override fun stageAudiobookCheckpoints(checkpoints: Map<String, BackupAudiobookCheckpoint>, replaceMode: Boolean) {
+            pendingAudiobookCheckpoints = LinkedHashMap(checkpoints) to replaceMode
         }
 
         override fun listBookmarksForBook(bookId: String): List<BackupBookmarkEntry> {
@@ -687,6 +753,14 @@ class SqliteLibraryBackupStore internal constructor(
 
         private fun tableExists(db: SQLiteDatabase, name: String): Boolean =
             db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", arrayOf(name)).use { it.moveToFirst() }
+
+        private fun queryAllBookIds(db: SQLiteDatabase): Set<String> {
+            val out = HashSet<String>()
+            db.rawQuery("SELECT id FROM books", null).use { c ->
+                while (c.moveToNext()) out.add(c.getString(0))
+            }
+            return out
+        }
 
         private fun queryReferencedFileNames(db: SQLiteDatabase): Set<String> {
             val out = HashSet<String>()

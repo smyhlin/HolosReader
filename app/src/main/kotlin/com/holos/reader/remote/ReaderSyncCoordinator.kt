@@ -1449,6 +1449,30 @@ class ReaderSyncCoordinator(
             for (event in candidates) {
                 if (event.eventId in seenOversizedIds) continue
                 if (store.blockingConflictId(event.entityType, event.syncId, scope) != null) continue
+                // R824: Isolate persisted outbox rows with control characters in editionGroupId
+                // and re-queue the intent under a sanitized printable ID with a fresh eventId.
+                if (SyncWireCodec.hasControlChars(event.editionGroupId)) {
+                    val sanitizedEdition = SyncWireCodec.sanitizePersistedEditionGroupId(event.editionGroupId)
+                    val sanitizedSyncId = if (event.entityType == SyncEntityType.POSITION &&
+                        event.syncId == SyncWireCodec.positionSyncId(event.editionGroupId)
+                    ) {
+                        SyncWireCodec.positionSyncId(sanitizedEdition)
+                    } else {
+                        event.syncId
+                    }
+                    if (event.submitted) store.isolateOversizedOutbox(event.eventId)
+                    else store.removeOutbox(event.eventId)
+                    store.enqueueOutbox(
+                        event.copy(
+                            eventId = UUID.randomUUID().toString(),
+                            syncId = sanitizedSyncId,
+                            editionGroupId = sanitizedEdition,
+                            submitted = false,
+                        ),
+                    )
+                    if (seenOversizedIds.add(event.eventId)) isolatedAny = true
+                    continue
+                }
                 // R691: Isolate oversized per-event payloads (including legacy submitted rows)
                 // without altering bytes under an existing eventId or blocking later valid edits.
                 val payloadBytes = event.payloadJson.toByteArray(Charsets.UTF_8).size
@@ -1724,6 +1748,22 @@ class ReaderSyncCoordinator(
     internal fun conflictResolutions(conflict: SyncConflictRecord): List<SyncConflictResolution> {
         val binding = activeBinding() ?: return emptyList()
         return resolutionPlan(conflict, binding)?.choices.orEmpty()
+    }
+
+    /** R836: Resolves the verified local destination for a reading-position conflict. */
+    internal fun positionConflictDisplayInfo(conflict: SyncConflictRecord): SyncPositionConflictDisplayInfo? {
+        if (conflict.entityType != SyncEntityType.POSITION) return null
+        val binding = activeBinding() ?: return null
+        val plan = resolutionPlan(conflict, binding) ?: return null
+        val pos = plan.remotePosition ?: return null
+        val remoteSha = plan.remote?.bookSha?.takeIf { it.isNotBlank() }
+        val localSha = plan.bookSha?.takeIf { it.isNotBlank() }
+        val isDifferentEdition = remoteSha != null && localSha != null && !remoteSha.equals(localSha, ignoreCase = true)
+        return SyncPositionConflictDisplayInfo(
+            resolvedSpineIndex = pos.spineIndex,
+            resolvedBlockIndex = pos.blockIndex,
+            isDifferentEdition = isDifferentEdition,
+        )
     }
 
     fun resolveConflict(
@@ -2108,6 +2148,18 @@ class ReaderSyncCoordinator(
                 return RemoteOutcome.CONFLICT
             }
             applyPosition(book.bookId, ev.syncId, scope, resolved, ev.revision, ev.clientUpdatedAtMs)
+            // R837: Retire strictly older non-blocking POSITION conflicts superseded by this applied revision.
+            for (c in store.listUnresolvedConflicts()) {
+                if (c.entityType == SyncEntityType.POSITION &&
+                    !c.blocksPush &&
+                    c.bookId == book.bookId &&
+                    c.syncId == ev.syncId &&
+                    c.destinationScope == scope &&
+                    c.serverRevision < ev.revision
+                ) {
+                    store.markConflictResolved(c.id)
+                }
+            }
         } else {
             applyEntityPayload(
                 ev.entityType, book.bookId, book.contentSha256, ev.bookSha256, ev.syncId, scope, ev.op, payload, ev.revision, ev.clientUpdatedAtMs,
