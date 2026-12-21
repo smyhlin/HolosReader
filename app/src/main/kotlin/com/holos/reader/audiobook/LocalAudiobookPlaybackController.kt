@@ -1157,7 +1157,7 @@ class LocalAudiobookPlaybackController internal constructor(
                     skippedMissingTrack = skippedGap,
                 )
                 val sleepBoundaryHit =
-                    (sleepEndOfChapter && sleepAnchorChapterIndex >= 0 && candidate.chapterIndex != sleepAnchorChapterIndex) ||
+                    (sleepEndOfChapter && sleepAnchorChapterIndex >= 0 && !isSameChapterBoundary(candidate.chapterIndex, sleepAnchorChapterIndex)) ||
                         (sleepDeadlineElapsedMs > 0L && elapsedRealtimeMs() >= sleepDeadlineElapsedMs)
                 if (sleepBoundaryHit) {
                     stoppedForSleep = true
@@ -1261,7 +1261,7 @@ class LocalAudiobookPlaybackController internal constructor(
                 currentChapterIndex = newChapter
                 if (chapterChanged) refreshMediaService()
                 if (kotlin.math.abs(newGlobal - lastPersistedMs) >= 2_000L) persistState(syncCommit = false)
-                if (sleepEndOfChapter && sleepAnchorChapterIndex >= 0 && newChapter != sleepAnchorChapterIndex) {
+                if (sleepEndOfChapter && sleepAnchorChapterIndex >= 0 && !isSameChapterBoundary(newChapter, sleepAnchorChapterIndex)) {
                     return@synchronized true
                 }
                 if (sleepDeadlineElapsedMs > 0L && elapsedRealtimeMs() >= sleepDeadlineElapsedMs) {
@@ -1277,6 +1277,13 @@ class LocalAudiobookPlaybackController internal constructor(
         } else {
             notifyListener()
         }
+    }
+
+    private fun isSameChapterBoundary(aIdx: Int, bIdx: Int): Boolean {
+        if (aIdx == bIdx) return true
+        val a = manifest.chapters.getOrNull(aIdx) ?: return false
+        val b = manifest.chapters.getOrNull(bIdx) ?: return false
+        return a.trackIndex == b.trackIndex && a.startMs == b.startMs
     }
 
     private fun updateTrackDurationInManifest(trackIdx: Int, measuredDurationMs: Long) {
