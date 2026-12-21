@@ -111,8 +111,12 @@ object W3cAudiobookManifestParser {
             .firstOrNull { it.startsWith("t=", ignoreCase = true) }
             ?.substring(2)
             ?: return null
-        val startToken = tPart.substringBefore(',').trim()
+        var startToken = tPart.substringBefore(',').trim()
         if (startToken.isEmpty()) return null
+        if (startToken.startsWith("npt:", ignoreCase = true)) {
+            startToken = startToken.substring(4).trim()
+            if (startToken.isEmpty()) return null
+        }
         if (':' in startToken) {
             val parts = startToken.split(':')
             return try {

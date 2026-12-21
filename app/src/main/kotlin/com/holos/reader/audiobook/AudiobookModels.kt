@@ -330,11 +330,16 @@ object AudiobookTimeline {
         val tracks = manifest.tracks
         if (chapters.isEmpty() || tracks.isEmpty() || direction == 0) return null
         val starts = trackGlobalStarts(tracks)
+        val currentCh = chapters.getOrNull(currentChapterIndex)
         val step = if (direction > 0) 1 else -1
         var skipped = false
         var idx = currentChapterIndex + step
         while (idx in chapters.indices) {
             val ch = chapters[idx]
+            if (currentCh != null && ch.trackIndex == currentCh.trackIndex && ch.startMs == currentCh.startMs) {
+                idx += step
+                continue
+            }
             val track = tracks.getOrNull(ch.trackIndex)
             if (!ch.missingTrack && track != null && !track.missing) {
                 val localMs = ch.startMs.coerceAtLeast(0L).let {
@@ -424,8 +429,16 @@ object AudiobookTimeline {
                     if (idx >= 0) local = tracks[idx].durationMs.coerceAtLeast(0L)
                     continue
                 }
-                firstPlayableSeen = idx
                 val dur = t.durationMs.coerceAtLeast(0L)
+                if (idx < startIdx && dur <= 0L) {
+                    // Cannot compute offset from the end of a previous track with unknown duration;
+                    // clamp to the start of the last playable track we had a known boundary on.
+                    val anchorIdx = if (firstPlayableSeen >= 0) firstPlayableSeen else startIdx
+                    val globalPos = starts[anchorIdx]
+                    val chIdx = chapterIndexAtPosition(manifest.chapters, anchorIdx, 0L, globalPos)
+                    return ResolvedPlaybackTarget(anchorIdx, 0L, globalPos, chIdx, skipped)
+                }
+                firstPlayableSeen = idx
                 val clampedLocal = if (dur > 0L) local.coerceAtMost(dur) else local
                 if (remaining <= clampedLocal) {
                     val destLocal = clampedLocal - remaining
@@ -456,6 +469,9 @@ object AudiobookTimeline {
 }
 
 object AudiobookManifestJson {
+
+    internal const val MAX_MANIFEST_JSON_VALUES = 100_000
+    internal const val MAX_MANIFEST_JSON_BYTES = 4 * 1024 * 1024
 
     fun serialize(manifest: AudiobookManifest): String {
         val sb = StringBuilder(2048)
@@ -526,7 +542,10 @@ object AudiobookManifestJson {
     }
 
     fun parse(jsonText: String): AudiobookManifest {
-        val root = BoundedJson(jsonText).read()
+        require(jsonText.toByteArray(Charsets.UTF_8).size <= MAX_MANIFEST_JSON_BYTES) {
+            "Audiobook manifest JSON exceeds size limit"
+        }
+        val root = BoundedJson(jsonText, maxValues = MAX_MANIFEST_JSON_VALUES).read()
         val schemaVersion = asLong(root["schemaVersion"])?.toInt() ?: AudiobookManifest.CURRENT_SCHEMA_VERSION
         val publicationKind = root["publicationKind"] as? String ?: AudiobookManifest.PUBLICATION_KIND
         val originKind = AudiobookOriginKind.fromWire(root["originAudioKind"] as? String)
