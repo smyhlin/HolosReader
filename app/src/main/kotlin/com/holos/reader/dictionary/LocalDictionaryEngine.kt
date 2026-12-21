@@ -104,8 +104,13 @@ class HdictPack private constructor(
             val headers = HashMap<String, String>()
             val rows = ArrayList<Array<String>>()
             BufferedReader(InputStreamReader(input, StandardCharsets.UTF_8)).use { reader ->
+                var firstLine = true
                 while (true) {
-                    val line = reader.readLine() ?: break
+                    var line = reader.readLine() ?: break
+                    if (firstLine) {
+                        firstLine = false
+                        if (line.startsWith("\uFEFF")) line = line.substring(1)
+                    }
                     val trimmed = line.trim()
                     if (trimmed.isEmpty()) continue
                     if (trimmed.startsWith("#")) {
@@ -197,10 +202,7 @@ class StarDictPack private constructor(
         val out = ArrayList<DictionaryEntry>(recs.size)
         for (rec in recs) {
             if (rec.offset < 0 || rec.size <= 0 || rec.offset + rec.size > dictBytes.size) continue
-            val rawText = String(dictBytes, rec.offset, rec.size, StandardCharsets.UTF_8)
-                .replace(Regex("<[^>]+>"), " ")
-                .replace(Regex("\\s+"), " ")
-                .trim()
+            val rawText = decodeRecord(dictBytes, rec.offset, rec.size, sameTypeSequence)
             if (rawText.isEmpty()) continue
             out.add(
                 DictionaryEntry(
@@ -274,7 +276,7 @@ class StarDictPack private constructor(
             }
             val bookName = props["bookname"].orEmpty().ifBlank { fallbackId }
             val offsetBits = props["idxoffsetbits"]?.toIntOrNull() ?: 32
-            val sameType = props["sametypesequence"].orEmpty().ifBlank { "m" }
+            val sameType = props["sametypesequence"].orEmpty().trim()
             val srcLang = (sourceLangOverride ?: props["sourcelang"] ?: inferLangPair(bookName).first).lowercase(Locale.ROOT)
             val tgtLang = (targetLangOverride ?: props["targetlang"] ?: inferLangPair(bookName).second).lowercase(Locale.ROOT)
             val license = props["license"] ?: props["description"] ?: "User-imported StarDict dictionary"
@@ -324,12 +326,119 @@ class StarDictPack private constructor(
             return StarDictPack(meta, map, dictBytes, sameType)
         }
 
-        private fun inferLangPair(bookName: String): Pair<String, String> {
-            val lower = bookName.lowercase(Locale.ROOT)
+        internal fun decodeRecord(
+            bytes: ByteArray,
+            offset: Int,
+            size: Int,
+            sameTypeSequence: String,
+        ): String {
+            val end = (offset + size).coerceAtMost(bytes.size)
+            var pos = offset
+            val meanings = ArrayList<String>()
+
+            fun readBigEndianInt(at: Int): Int {
+                return ((bytes[at].toInt() and 0xFF) shl 24) or
+                    ((bytes[at + 1].toInt() and 0xFF) shl 16) or
+                    ((bytes[at + 2].toInt() and 0xFF) shl 8) or
+                    (bytes[at + 3].toInt() and 0xFF)
+            }
+
+            fun handleField(type: Char, fieldStart: Int, fieldEnd: Int) {
+                if (fieldEnd <= fieldStart) return
+                // Trim any trailing NUL bytes within field bounds
+                var cleanEnd = fieldEnd
+                while (cleanEnd > fieldStart && bytes[cleanEnd - 1] == 0.toByte()) cleanEnd--
+                if (cleanEnd <= fieldStart) return
+                when (type) {
+                    // Phonetic / resource / binary fields are not definitions/translations
+                    't', 'y', 'r' -> return
+                    // Plain text fields: keep angle brackets intact (R817)
+                    'm', 'l', 'g', 'n' -> {
+                        val text = String(bytes, fieldStart, cleanEnd - fieldStart, StandardCharsets.UTF_8)
+                            .replace("\u0000", "")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                        if (text.isNotEmpty()) meanings.add(text)
+                    }
+                    // Markup fields (HTML / XDXF / KingSoft / MediaWiki)
+                    'h', 'x', 'k', 'w' -> {
+                        val text = String(bytes, fieldStart, cleanEnd - fieldStart, StandardCharsets.UTF_8)
+                            .replace("\u0000", "")
+                            .replace(Regex("<[^>]+>"), " ")
+                            .replace("&lt;", "<")
+                            .replace("&gt;", ">")
+                            .replace("&amp;", "&")
+                            .replace("&quot;", "\"")
+                            .replace("&#39;", "'")
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                        if (text.isNotEmpty()) meanings.add(text)
+                    }
+                    else -> return
+                }
+            }
+
+            if (sameTypeSequence.isNotEmpty()) {
+                for (i in sameTypeSequence.indices) {
+                    if (pos >= end) break
+                    val type = sameTypeSequence[i]
+                    val isLast = (i == sameTypeSequence.lastIndex)
+                    if (type.isLowerCase()) {
+                        if (isLast) {
+                            handleField(type, pos, end)
+                            pos = end
+                        } else {
+                            var nul = pos
+                            while (nul < end && bytes[nul] != 0.toByte()) nul++
+                            handleField(type, pos, nul)
+                            pos = if (nul < end) nul + 1 else end
+                        }
+                    } else {
+                        if (isLast) {
+                            pos = end
+                        } else if (pos + 4 <= end) {
+                            val len = readBigEndianInt(pos).coerceAtLeast(0)
+                            pos = (pos + 4 + len).coerceAtMost(end)
+                        } else {
+                            break
+                        }
+                    }
+                }
+            } else {
+                while (pos < end) {
+                    val type = (bytes[pos].toInt() and 0xFF).toChar()
+                    pos++
+                    if (type.isLowerCase()) {
+                        var nul = pos
+                        while (nul < end && bytes[nul] != 0.toByte()) nul++
+                        handleField(type, pos, nul)
+                        pos = if (nul < end) nul + 1 else end
+                    } else if (type.isUpperCase()) {
+                        if (pos + 4 <= end) {
+                            val len = readBigEndianInt(pos).coerceAtLeast(0)
+                            pos = (pos + 4 + len).coerceAtMost(end)
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            return meanings.joinToString("; ")
+        }
+
+        internal fun inferLangPair(bookName: String): Pair<String, String> {
+            val normalized = bookName
+                .lowercase(Locale.ROOT)
+                .replace(Regex("[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u2192/]+"), "-")
+                .replace(Regex("\\s*-\\s*"), "-")
+                .replace(Regex("\\s+"), " ")
+                .trim()
             return when {
-                "en-uk" in lower || "english-ukrainian" in lower -> "en" to "uk"
-                "uk-en" in lower || "ukrainian-english" in lower -> "uk" to "en"
-                "uk-uk" in lower || "тлумачний" in lower -> "uk" to "uk"
+                "en-uk" in normalized || "english-ukrainian" in normalized || "англійсько-українськ" in normalized -> "en" to "uk"
+                "uk-en" in normalized || "ukrainian-english" in normalized || "українсько-англійськ" in normalized -> "uk" to "en"
+                "uk-uk" in normalized || "ukrainian-ukrainian" in normalized || "тлумачний" in normalized -> "uk" to "uk"
                 else -> "uk" to "en"
             }
         }
