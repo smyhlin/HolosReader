@@ -1715,8 +1715,7 @@ object EpubStreamingParser {
                         val role = fastAttr(attrs, "role").orEmpty()
                         val isNoteRef = hasToken(epubType, "noteref") || role.equals("doc-noteref", ignoreCase = true)
                         val isBacklink = hasToken(epubType, "backlink") ||
-                            role.equals("doc-backlink", ignoreCase = true) ||
-                            currentBlockType() == BlockType.FOOTNOTE
+                            role.equals("doc-backlink", ignoreCase = true)
                         linkStack.addLast(OpenLink(href, isNoteRef, isBacklink, inlineBuf.length))
                     }
                 } else {
@@ -1773,12 +1772,48 @@ object EpubStreamingParser {
             var changed = false
             val updatedLinks = blk.links.map { lk ->
                 if (!lk.isNoteRef && lk.href.startsWith("#")) {
-                    val frag = lk.href.substring(1).trim()
-                    val targetIdx = anchorToBlock[frag]
-                        ?: anchorToBlock.entries.firstOrNull { it.key.equals(frag, ignoreCase = true) }?.value
+                    val frag = splitRawHref(lk.href).second
+                    val targetIdx = if (frag != null) {
+                        anchorToBlock[frag]
+                            ?: anchorToBlock.entries.firstOrNull { it.key.equals(frag, ignoreCase = true) }?.value
+                    } else null
                     if (targetIdx != null && blocks.getOrNull(targetIdx)?.type == BlockType.FOOTNOTE) {
                         changed = true
                         lk.copy(isNoteRef = true)
+                    } else {
+                        lk
+                    }
+                } else {
+                    lk
+                }
+            }
+            if (changed) {
+                blocks[bi] = blk.copy(links = updatedLinks)
+            }
+        }
+        // Promote untagged EPUB 2 backlinks inside BlockType.FOOTNOTE ONLY when they point back to
+        // a block containing a note reference (or use a backlink glyph like ↩/↑), leaving ordinary
+        // cross-references inside notes (e.g. glossary links) navigable as normal links (R850, #181).
+        val noteRefBlockIndices = HashSet<Int>()
+        for (bi in blocks.indices) {
+            if (blocks[bi].links.any { it.isNoteRef }) noteRefBlockIndices.add(bi)
+        }
+        for (bi in blocks.indices) {
+            val blk = blocks[bi]
+            if (blk.type != BlockType.FOOTNOTE || blk.links.isEmpty()) continue
+            var changed = false
+            val updatedLinks = blk.links.map { lk ->
+                if (!lk.isBacklink && !lk.isNoteRef && lk.href.startsWith("#")) {
+                    val frag = splitRawHref(lk.href).second
+                    val targetIdx = if (frag != null) {
+                        anchorToBlock[frag]
+                            ?: anchorToBlock.entries.firstOrNull { it.key.equals(frag, ignoreCase = true) }?.value
+                    } else null
+                    val linkText = blk.text.substring(lk.start.coerceIn(0, blk.text.length), lk.end.coerceIn(0, blk.text.length)).trim()
+                    val isBackGlyph = linkText == "↩" || linkText == "↑" || linkText == "⏎" || linkText == "⤴"
+                    if ((targetIdx != null && targetIdx in noteRefBlockIndices) || isBackGlyph) {
+                        changed = true
+                        lk.copy(isBacklink = true)
                     } else {
                         lk
                     }
