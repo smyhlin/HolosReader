@@ -172,6 +172,7 @@ object EpubNavigationHelper {
         val spineIndex: Int,
         val fragment: String?,
         val isSameChapter: Boolean,
+        val hasExplicitPath: Boolean = false,
     )
 
     private val EXTERNAL_SCHEMES = listOf("http:", "https:", "mailto:", "tel:", "javascript:", "data:")
@@ -243,6 +244,7 @@ object EpubNavigationHelper {
             spineIndex = matched.index,
             fragment = fragment,
             isSameChapter = matched.index == currentSpineIndex,
+            hasExplicitPath = true,
         )
     }
 
@@ -268,6 +270,93 @@ object EpubNavigationHelper {
             idx++
         }
         return parts.joinToString("\n\n")
+    }
+
+    fun resolveSameChapterTargetBlock(
+        chapter: ParsedChapter,
+        resolved: ResolvedInternalLink,
+    ): Int? {
+        if (!resolved.isSameChapter) return null
+        val frag = resolved.fragment?.trim()?.takeIf { it.isNotEmpty() }
+        if (frag != null) {
+            return resolveFragmentBlock(chapter, frag)
+        }
+        return if (resolved.hasExplicitPath && chapter.blocks.isNotEmpty()) 0 else null
+    }
+
+    fun shouldUseHistoryUndoForBacklink(
+        resolved: ResolvedInternalLink?,
+        undoTarget: Pair<Int, Int>?,
+        sameChapterTargetBlock: Int?,
+        blockBacklinkCount: Int,
+    ): Boolean {
+        if (undoTarget == null) return false
+        if (resolved == null) return true
+        if (undoTarget.first != resolved.spineIndex) return false
+        if (resolved.isSameChapter) {
+            return sameChapterTargetBlock == null || sameChapterTargetBlock == undoTarget.second
+        }
+        return blockBacklinkCount <= 1
+    }
+
+    fun findTappedLinkForOffset(
+        links: List<InlineLink>,
+        offset: Int,
+        tolerance: Int = 2,
+    ): InlineLink? {
+        if (links.isEmpty()) return null
+        val exact = links.filter { offset >= it.start && offset < it.end }
+        if (exact.isNotEmpty()) {
+            return exact.minByOrNull { it.end - it.start }
+        }
+        val trailingBoundary = links.filter { offset == it.end && it.end > it.start }
+        if (trailingBoundary.isNotEmpty()) {
+            return trailingBoundary.minByOrNull { it.end - it.start }
+        }
+        var best: InlineLink? = null
+        var bestDist = Int.MAX_VALUE
+        for (link in links) {
+            val dist = when {
+                offset < link.start -> link.start - offset
+                offset > link.end -> offset - link.end
+                else -> 0
+            }
+            if (dist <= tolerance && dist < bestDist) {
+                bestDist = dist
+                best = link
+            }
+        }
+        return best
+    }
+
+    fun buildLinkAccessibilityLabels(block: ReaderBlock, en: Boolean): List<String> {
+        if (block.links.isEmpty()) return emptyList()
+        val textLen = block.text.length
+        val baseLabels = block.links.map { link ->
+            val rolePrefix = when {
+                link.isNoteRef -> if (en) "Open note" else "Відкрити примітку"
+                link.isBacklink -> if (en) "Return to text" else "Повернутися до тексту"
+                else -> if (en) "Follow link" else "Перейти за посиланням"
+            }
+            val start = link.start.coerceIn(0, textLen)
+            val end = link.end.coerceIn(start, textLen)
+            val snippet = block.text.substring(start, end).trim()
+                .replace(Regex("\\s+"), " ")
+                .let { if (it.length > 36) it.take(35).trimEnd() + "…" else it }
+            if (snippet.isNotEmpty()) "$rolePrefix: $snippet" else rolePrefix
+        }
+        val counts = HashMap<String, Int>()
+        for (lbl in baseLabels) counts[lbl] = (counts[lbl] ?: 0) + 1
+        val seen = HashMap<String, Int>()
+        return baseLabels.map { lbl ->
+            if ((counts[lbl] ?: 0) > 1) {
+                val n = (seen[lbl] ?: 0) + 1
+                seen[lbl] = n
+                "$lbl ($n)"
+            } else {
+                lbl
+            }
+        }
     }
 
     /**

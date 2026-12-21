@@ -199,6 +199,9 @@ class MediaOverlayPlaybackController internal constructor(
     private var skipNotesEnabled: Boolean = true
 
     @Volatile
+    private var includedSkippableClipIndices: Set<Int> = emptySet()
+
+    @Volatile
     private var pendingStartOffsetMs: Long = 0L
 
     @Volatile
@@ -313,7 +316,12 @@ class MediaOverlayPlaybackController internal constructor(
 
     fun currentChapterTimingMs(): Pair<Long, Long> {
         val doc = overlayDoc ?: return 0L to 0L
-        val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
+        val included = includedSkippableClipIndices
+        val total = EpubMediaOverlayParser.computePlayableDurationMs(
+            doc = doc,
+            skipNotes = skipNotesEnabled,
+            includedSkippableClipIndices = included,
+        ).coerceAtLeast(1L)
         val pending = synchronized(playerLock) {
             pendingAsyncLoad?.takeIf {
                 it.gen == sessionGen.get() &&
@@ -329,6 +337,7 @@ class MediaOverlayPlaybackController internal constructor(
             clipIndex = idx,
             audioPositionMs = audioPos,
             skipNotes = skipNotesEnabled,
+            includedSkippableClipIndices = included,
         ).coerceIn(0L, total)
         return pos to total
     }
@@ -365,6 +374,11 @@ class MediaOverlayPlaybackController internal constructor(
         } else {
             EpubMediaOverlayParser.nextPlayableClipIndex(doc.clips, startClipIndex, skipNotes)
                 ?: return 0L
+        }
+        includedSkippableClipIndices = if (allowSkippableStart && doc.clips[resolvedStartIdx].isSkippable) {
+            setOf(resolvedStartIdx)
+        } else {
+            emptySet()
         }
 
         val gen = sessionGen.incrementAndGet()
@@ -516,6 +530,9 @@ class MediaOverlayPlaybackController internal constructor(
             resolved ?: return false
         }
         val clip = doc.clips[targetIdx]
+        if (allowSkippable && clip.isSkippable) {
+            includedSkippableClipIndices = includedSkippableClipIndices + targetIdx
+        }
         val posMs = audioPositionMs?.coerceAtLeast(clip.clipBeginMs) ?: clip.clipBeginMs
         val gen = sessionGen.get()
         if (!playingFlag.get() || waitingForFocus.get()) {
@@ -541,8 +558,13 @@ class MediaOverlayPlaybackController internal constructor(
      */
     fun seekToFraction(fraction: Float): Boolean {
         val doc = overlayDoc ?: return false
-        if (!EpubMediaOverlayParser.hasUnambiguousTimeline(doc, skipNotesEnabled)) return false
-        val total = EpubMediaOverlayParser.computePlayableDurationMs(doc, skipNotesEnabled).coerceAtLeast(1L)
+        val included = includedSkippableClipIndices
+        if (!EpubMediaOverlayParser.hasUnambiguousTimeline(doc, skipNotesEnabled, includedSkippableClipIndices = included)) return false
+        val total = EpubMediaOverlayParser.computePlayableDurationMs(
+            doc = doc,
+            skipNotes = skipNotesEnabled,
+            includedSkippableClipIndices = included,
+        ).coerceAtLeast(1L)
         val targetChapterMs = (total * fraction.coerceIn(0f, 1f)).toLong()
         return seekToChapterPositionMs(targetChapterMs)
     }
@@ -552,13 +574,15 @@ class MediaOverlayPlaybackController internal constructor(
      */
     fun seekToChapterPositionMs(chapterPositionMs: Long): Boolean {
         val doc = overlayDoc ?: return false
-        if (!EpubMediaOverlayParser.hasUnambiguousTimeline(doc, skipNotesEnabled)) return false
+        val included = includedSkippableClipIndices
+        if (!EpubMediaOverlayParser.hasUnambiguousTimeline(doc, skipNotesEnabled, includedSkippableClipIndices = included)) return false
         val durations = EpubMediaOverlayParser.resolveClipDurationsMs(doc)
         val (clip, withinMs) = EpubMediaOverlayParser.findClipAtChapterPositionMs(
             clips = doc.clips,
             chapterPositionMs = chapterPositionMs,
             skipNotes = skipNotesEnabled,
             resolvedDurationsMs = durations,
+            includedSkippableClipIndices = included,
         ) ?: return false
         return seekToClip(clip.index, audioPositionMs = clip.clipBeginMs + withinMs, allowSkippable = true)
     }
@@ -628,6 +652,7 @@ class MediaOverlayPlaybackController internal constructor(
         playingFlag.set(false)
         pausedFlag.set(false)
         waitingForFocus.set(false)
+        includedSkippableClipIndices = emptySet()
         cancelActivePoll()
         synchronized(playerLock) { pendingAsyncLoad = null }
         if (clearReturnStack) noteReturnStack.clear()

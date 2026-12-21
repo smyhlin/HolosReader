@@ -78,9 +78,31 @@ object MediaOverlayStartTargetResolver {
                     doc.spineIndex,
                     doc.spineHref,
                 )
-                val unchangedReadingPosition = resolvedTarget == null || resolvedTarget.blockIndex == blockIndex
-                if (unchangedReadingPosition) {
-                    val clampedPos = savedResume.audioPositionMs.takeIf { it >= 0L }
+                val clampedPos = savedResume.audioPositionMs.takeIf { it >= 0L }
+                if (resolvedTarget != null) {
+                    if (resolvedTarget.blockIndex == blockIndex) {
+                        return Resolution.Play(
+                            clipIndex = savedClip.index,
+                            audioPositionMs = clampedPos,
+                            allowSkippableStart = savedClip.isSkippable,
+                            usedResumeCheckpoint = true,
+                        )
+                    }
+                } else {
+                    val matchingCurrentBlock = EpubMediaOverlayParser.findClipForBlock(
+                        doc = doc,
+                        chapter = chapter,
+                        blockIndex = blockIndex,
+                        includeSkippable = !skipNotes,
+                    )
+                    if (matchingCurrentBlock != null) {
+                        return Resolution.Play(
+                            clipIndex = matchingCurrentBlock.index,
+                            audioPositionMs = null,
+                            allowSkippableStart = false,
+                            usedResumeCheckpoint = false,
+                        )
+                    }
                     return Resolution.Play(
                         clipIndex = savedClip.index,
                         audioPositionMs = clampedPos,

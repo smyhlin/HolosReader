@@ -1105,8 +1105,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                             returnBlockPosition = position,
                             returnAnchorView = view,
                         )
-                    } else if (blk.links.isNotEmpty()) {
+                    } else if (blk.links.size == 1) {
                         handleInlineLinkTap(blk.links.first(), position)
+                    } else if (blk.links.size > 1) {
+                        showBlockLinksChooser(blk, position)
                     }
                 } else if (position == currentBlocks.size) {
                     nextLinearChapterIndex?.let { next ->
@@ -3822,7 +3824,7 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     ): com.holos.reader.epub.InlineLink? {
         if (block.links.isEmpty()) return null
         val offset = charOffsetAt(tv, localX, localY) ?: return null
-        return block.links.firstOrNull { offset in (it.start - 2)..(it.end + 2) }
+        return EpubNavigationHelper.findTappedLinkForOffset(block.links, offset)
     }
 
     private fun findTappedAnnotation(
@@ -3918,11 +3920,36 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
     }
 
     private fun resolveInternalFragmentBlock(href: String): Int? {
-        val frag = href.substringAfter('#', "").trim()
+        val frag = EpubStreamingParser.splitRawHref(href).second?.trim().orEmpty()
         if (frag.isEmpty()) return null
-        return currentAnchorToBlock[frag]
-            ?: currentAnchorToBlock.entries.firstOrNull { it.key.equals(frag, ignoreCase = true) }?.value
-            ?: currentBlocks.indexOfFirst { it.anchorId.equals(frag, ignoreCase = true) }.takeIf { it >= 0 }
+        return EpubNavigationHelper.resolveFragmentBlock(
+            ParsedChapter(currentBlocks, currentAnchorToBlock),
+            frag,
+        )
+    }
+
+    private fun showBlockLinksChooser(block: ReaderBlock, sourceBlockPosition: Int) {
+        if (block.links.isEmpty()) return
+        if (block.links.size == 1) {
+            handleInlineLinkTap(block.links[0], sourceBlockPosition)
+            return
+        }
+        val en = prefs.appLanguage == "en"
+        val labels = EpubNavigationHelper.buildLinkAccessibilityLabels(block, en).toTypedArray()
+        val p = UiTheme.readerPalette(prefs)
+        var picked = false
+        val dialog = UiTheme.dialogBuilder(this@ReaderActivity, p)
+            .setTitle(tr("Посилання в абзаці", "Links in paragraph"))
+            .setItems(labels) { _, which ->
+                picked = true
+                block.links.getOrNull(which)?.let { handleInlineLinkTap(it, sourceBlockPosition) }
+            }
+            .setNegativeButton(tr("Закрити", "Close"), null)
+            .create()
+        dialog.setOnDismissListener {
+            if (!picked) restoreBlockAccessibilityFocus(sourceBlockPosition)
+        }
+        UiTheme.showThemedDialog(dialog, p)
     }
 
     private fun jumpToBlockWithPulse(targetIdx: Int) {
@@ -3968,7 +3995,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                 return
             }
             if (resolved.isSameChapter) {
-                val targetIdx = resolveInternalFragmentBlock(link.href)
+                val targetIdx = EpubNavigationHelper.resolveFragmentBlock(
+                    ParsedChapter(currentBlocks, currentAnchorToBlock),
+                    resolved.fragment,
+                )
                 if (targetIdx == null) {
                     Toast.makeText(this, tr("Примітку не знайдено", "Footnote not found"), Toast.LENGTH_SHORT).show()
                     return
@@ -4067,26 +4097,39 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
         }
 
         if (link.isBacklink) {
-            if (navigationHistory.canUndo && (resolved == null || navigationHistory.peekUndo()?.first == resolved.spineIndex)) {
+            val currentChapter = ParsedChapter(currentBlocks, currentAnchorToBlock)
+            val sameChapterTarget = if (resolved?.isSameChapter == true) {
+                EpubNavigationHelper.resolveSameChapterTargetBlock(currentChapter, resolved)
+            } else null
+            val blockBacklinkCount = currentBlocks.getOrNull(sourceBlockPosition)?.links?.count { it.isBacklink } ?: 1
+            val undoTarget = if (navigationHistory.canUndo) navigationHistory.peekUndo() else null
+            if (EpubNavigationHelper.shouldUseHistoryUndoForBacklink(resolved, undoTarget, sameChapterTarget, blockBacklinkCount)) {
                 moveThroughHistory(undo = true)
                 return
             }
             if (resolved != null) {
                 if (resolved.isSameChapter) {
-                    val jumpTarget = resolveInternalFragmentBlock(link.href) ?: footnoteReturnBlockIndex
+                    val jumpTarget = sameChapterTarget ?: footnoteReturnBlockIndex
                     if (jumpTarget != null) {
                         footnoteReturnBlockIndex = null
+                        navigateWithHistory(
+                            targetChapter = chapterIndex,
+                            targetBlock = jumpTarget,
+                            targetFragment = resolved.fragment,
+                            origin = chapterIndex to sourceBlockPosition,
+                            offerReturnChip = true,
+                        )
                         jumpToBlockWithPulse(jumpTarget)
                         return
                     }
                 } else {
                     showReturnNavChip = false
-                    loadChapter(
-                        resolved.spineIndex,
-                        scrollToBlock = 0,
-                        autoPlay = controller.isPlaying && !controller.isPaused,
+                    navigateWithHistory(
+                        targetChapter = resolved.spineIndex,
+                        targetBlock = 0,
                         targetFragment = resolved.fragment,
-                        onCommitted = { updateReturnNavChip() },
+                        origin = chapterIndex to sourceBlockPosition,
+                        offerReturnChip = true,
                     )
                     return
                 }
@@ -4106,7 +4149,10 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             return
         }
         if (resolved.isSameChapter) {
-            val targetIdx = resolveInternalFragmentBlock(link.href)
+            val targetIdx = EpubNavigationHelper.resolveSameChapterTargetBlock(
+                ParsedChapter(currentBlocks, currentAnchorToBlock),
+                resolved,
+            )
             if (targetIdx != null) {
                 navigateWithHistory(
                     targetChapter = chapterIndex,
@@ -5344,13 +5390,23 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
             }
             val tableA11y = textA11y.tableRowInfo
             if ((!preview && block.links.isNotEmpty()) || tableA11y != null) {
-                val primaryLink = if (!preview) block.links.firstOrNull() else null
-                val actionLabel = when {
-                    primaryLink == null -> null
-                    primaryLink.isNoteRef -> tr("Відкрити примітку", "Open note")
-                    primaryLink.isBacklink -> tr("Повернутися до тексту", "Return to text")
-                    else -> tr("Перейти за посиланням", "Follow link")
+                val blockLinks = if (!preview) block.links else emptyList()
+                val linkLabels = if (blockLinks.isNotEmpty()) {
+                    EpubNavigationHelper.buildLinkAccessibilityLabels(block, en)
+                } else emptyList()
+                val primaryActionLabel = when {
+                    blockLinks.isEmpty() -> null
+                    blockLinks.size == 1 -> {
+                        val only = blockLinks[0]
+                        when {
+                            only.isNoteRef -> tr("Відкрити примітку", "Open note")
+                            only.isBacklink -> tr("Повернутися до тексту", "Return to text")
+                            else -> tr("Перейти за посиланням", "Follow link")
+                        }
+                    }
+                    else -> tr("Вибрати посилання (${blockLinks.size})", "Choose link (${blockLinks.size})")
                 }
+                val customActionBaseId = 0x7F0A0500
                 tv.accessibilityDelegate = object : View.AccessibilityDelegate() {
                     override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                         super.onInitializeAccessibilityNodeInfo(host, info)
@@ -5363,19 +5419,39 @@ class ReaderActivity : Activity(), TtsPlaybackController.Listener {
                                 tableA11y.isHeader,
                             )
                         }
-                        if (primaryLink != null && actionLabel != null) {
+                        if (primaryActionLabel != null) {
                             info.addAction(
                                 AccessibilityNodeInfo.AccessibilityAction(
                                     AccessibilityNodeInfo.ACTION_CLICK,
-                                    actionLabel,
+                                    primaryActionLabel,
                                 ),
                             )
+                        }
+                        if (blockLinks.size > 1) {
+                            val maxActions = minOf(blockLinks.size, 12)
+                            for (idx in 0 until maxActions) {
+                                info.addAction(
+                                    AccessibilityNodeInfo.AccessibilityAction(
+                                        customActionBaseId + idx,
+                                        linkLabels[idx],
+                                    ),
+                                )
+                            }
                         }
                     }
 
                     override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
-                        if (primaryLink != null && action == AccessibilityNodeInfo.ACTION_CLICK) {
-                            handleInlineLinkTap(primaryLink, position)
+                        if (blockLinks.isNotEmpty() && action == AccessibilityNodeInfo.ACTION_CLICK) {
+                            if (blockLinks.size == 1) {
+                                handleInlineLinkTap(blockLinks[0], position)
+                            } else {
+                                showBlockLinksChooser(block, position)
+                            }
+                            return true
+                        }
+                        if (blockLinks.size > 1 && action >= customActionBaseId && action < customActionBaseId + minOf(blockLinks.size, 12)) {
+                            val idx = action - customActionBaseId
+                            handleInlineLinkTap(blockLinks[idx], position)
                             return true
                         }
                         return super.performAccessibilityAction(host, action, args)

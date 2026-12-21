@@ -578,16 +578,24 @@ object EpubMediaOverlayParser {
         return raw
     }
 
+    private fun isClipSkipped(
+        index: Int,
+        clip: MediaOverlayClip,
+        skipNotes: Boolean,
+        includedSkippableClipIndices: Set<Int>,
+    ): Boolean = skipNotes && clip.isSkippable && index !in includedSkippableClipIndices
+
     fun hasUnambiguousTimeline(
         doc: MediaOverlayDocument,
         skipNotes: Boolean,
         resolvedFileDurationsMs: Map<String, Long> = emptyMap(),
+        includedSkippableClipIndices: Set<Int> = emptySet(),
     ): Boolean {
         val durations = resolveClipDurationsMs(doc, resolvedFileDurationsMs)
         var hasPlayable = false
         for (i in doc.clips.indices) {
             val clip = doc.clips[i]
-            if (skipNotes && clip.isSkippable) continue
+            if (isClipSkipped(i, clip, skipNotes, includedSkippableClipIndices)) continue
             hasPlayable = true
             if (durations[i] == null) return false
         }
@@ -598,13 +606,14 @@ object EpubMediaOverlayParser {
         doc: MediaOverlayDocument,
         skipNotes: Boolean,
         resolvedFileDurationsMs: Map<String, Long> = emptyMap(),
+        includedSkippableClipIndices: Set<Int> = emptySet(),
     ): Long {
         val durations = resolveClipDurationsMs(doc, resolvedFileDurationsMs)
         var playableSum = 0L
         var hasPlayableClip = false
         for (i in doc.clips.indices) {
             val clip = doc.clips[i]
-            if (skipNotes && clip.isSkippable) continue
+            if (isClipSkipped(i, clip, skipNotes, includedSkippableClipIndices)) continue
             hasPlayableClip = true
             playableSum += durations[i] ?: 0L
         }
@@ -623,6 +632,7 @@ object EpubMediaOverlayParser {
         chapterPositionMs: Long,
         skipNotes: Boolean,
         resolvedDurationsMs: List<Long?>? = null,
+        includedSkippableClipIndices: Set<Int> = emptySet(),
     ): Pair<MediaOverlayClip, Long>? {
         val targetMs = chapterPositionMs.coerceAtLeast(0L)
         var cursorMs = 0L
@@ -630,7 +640,7 @@ object EpubMediaOverlayParser {
         var lastPlayableDur = 0L
         for (i in clips.indices) {
             val clip = clips[i]
-            if (skipNotes && clip.isSkippable) continue
+            if (isClipSkipped(i, clip, skipNotes, includedSkippableClipIndices)) continue
             val dur = resolvedDurationsMs?.getOrNull(i) ?: clip.durationMs ?: 0L
             lastPlayable = clip
             lastPlayableDur = dur
@@ -652,14 +662,16 @@ object EpubMediaOverlayParser {
         clipIndex: Int,
         audioPositionMs: Long,
         skipNotes: Boolean,
+        includedSkippableClipIndices: Set<Int> = emptySet(),
     ): Long {
         var acc = 0L
         for (i in 0 until clipIndex.coerceIn(0, clips.size)) {
             val c = clips[i]
-            if (skipNotes && c.isSkippable) continue
+            if (isClipSkipped(i, c, skipNotes, includedSkippableClipIndices)) continue
             acc += c.durationMs ?: 0L
         }
         val active = clips.getOrNull(clipIndex) ?: return acc
+        if (isClipSkipped(clipIndex, active, skipNotes, includedSkippableClipIndices)) return acc
         val within = (audioPositionMs - active.clipBeginMs).coerceAtLeast(0L)
         val clamped = active.durationMs?.let { within.coerceAtMost(it) } ?: within
         return acc + clamped
