@@ -612,9 +612,10 @@ object EpubStreamingParser {
         scanTags(headChunk, 0, headChunk.length, "link") { attrs ->
             val rel = fastAttr(attrs, "rel")?.trim()?.lowercase().orEmpty()
             if (rel.split(Regex("\\s+")).any { it == "stylesheet" }) {
-                val href = fastAttr(attrs, "href")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
-                if (href != null && !href.startsWith("http://", ignoreCase = true) && !href.startsWith("https://", ignoreCase = true)) {
-                    out.add(href)
+                val rawHref = fastAttr(attrs, "href")?.let { decodeEntities(it).trim() }?.takeIf { it.isNotEmpty() }
+                if (rawHref != null && !rawHref.startsWith("http://", ignoreCase = true) && !rawHref.startsWith("https://", ignoreCase = true)) {
+                    val localPath = splitRawHref(rawHref).first.takeIf { it.isNotEmpty() }
+                    if (localPath != null) out.add(localPath)
                 }
             }
         }
@@ -671,7 +672,8 @@ object EpubStreamingParser {
         var chapterHasVerticalWritingMode = stylesheet.diagnostics.hasVerticalWritingMode
 
         val htmlAttrs = extractOpeningTagAttrs(rawHtml, "html")
-        val bodyAttrs = extractOpeningTagAttrs(rawHtml, "body")
+        val bodySlice = extractBodyElement(rawHtml)
+        val bodyAttrs = bodySlice?.first ?: extractOpeningTagAttrs(rawHtml, "body")
         val htmlHint = EpubCssStylesheet.ElementCssHint(
             tag = "html",
             id = fastAttr(htmlAttrs, "id")?.trim()?.takeIf { it.isNotEmpty() },
@@ -705,12 +707,13 @@ object EpubStreamingParser {
             chapterHasVerticalWritingMode = true
         }
 
-        val bodyStart = rawHtml.indexOf("<body", ignoreCase = true)
-        val body = if (bodyStart >= 0) {
-            val openEnd = rawHtml.indexOf('>', bodyStart)
-            val bodyClose = rawHtml.lastIndexOf("</body>", ignoreCase = true)
-            if (openEnd >= 0 && bodyClose > openEnd) rawHtml.substring(openEnd + 1, bodyClose) else rawHtml
-        } else rawHtml
+        val body = if (isSuppressedElement("body", bodyAttrs)) {
+            ""
+        } else if (bodySlice != null) {
+            rawHtml.substring(bodySlice.second, bodySlice.third)
+        } else {
+            rawHtml
+        }
 
         val blocks = ArrayList<ReaderBlock>(64)
         val anchorToBlock = LinkedHashMap<String, Int>()
@@ -1143,9 +1146,8 @@ object EpubStreamingParser {
             tableRowStack.removeLast()
         }
 
-        fun appendDecodedText(segment: String) {
-            if (segment.isEmpty()) return
-            val decoded = decodeEntities(segment)
+        fun appendPlainText(decoded: String) {
+            if (decoded.isEmpty()) return
             if (inRubyRp) return
             if (inRubyRt) {
                 rubyRtBuf.append(decoded)
@@ -1188,6 +1190,11 @@ object EpubStreamingParser {
             }
         }
 
+        fun appendDecodedText(segment: String) {
+            if (segment.isEmpty()) return
+            appendPlainText(decodeEntities(segment))
+        }
+
         fun mapBlockTag(tag: String, attrs: String): BlockType? = when (tag) {
             "h1" -> BlockType.HEADING_1
             "h2" -> BlockType.HEADING_2
@@ -1222,17 +1229,18 @@ object EpubStreamingParser {
             else -> null
         }
 
+        val suppressedStack = ArrayList<String>(4)
         var i = 0
         val len = body.length
         while (i < len) {
             val lt = body.indexOf('<', i)
             if (lt < 0) {
-                if (skipUntilCloseTag == null && svgTitleBuf == null && svgDescBuf == null) {
+                if (skipUntilCloseTag == null && suppressedStack.isEmpty() && svgTitleBuf == null && svgDescBuf == null) {
                     appendDecodedText(body.substring(i))
                 }
                 break
             }
-            if (lt > i && skipUntilCloseTag == null) {
+            if (lt > i && skipUntilCloseTag == null && suppressedStack.isEmpty()) {
                 val seg = body.substring(i, lt)
                 when {
                     svgTitleBuf != null -> svgTitleBuf.append(decodeEntities(seg))
@@ -1249,7 +1257,14 @@ object EpubStreamingParser {
             if (body.startsWith("<![CDATA[", lt)) {
                 val endCdata = body.indexOf("]]>", lt + 9)
                 if (endCdata >= 0) {
-                    if (skipUntilCloseTag == null) appendDecodedText(body.substring(lt + 9, endCdata))
+                    if (skipUntilCloseTag == null && suppressedStack.isEmpty()) {
+                        val rawCdata = body.substring(lt + 9, endCdata)
+                        when {
+                            svgTitleBuf != null -> svgTitleBuf.append(rawCdata)
+                            svgDescBuf != null -> svgDescBuf.append(rawCdata)
+                            else -> appendPlainText(rawCdata)
+                        }
+                    }
                     i = endCdata + 3
                 } else {
                     i = len
@@ -1265,7 +1280,7 @@ object EpubStreamingParser {
             val nextCh = if (lt + 1 < len) body[lt + 1] else ' '
             val looksLikeTag = nextCh == '/' || nextCh in 'a'..'z' || nextCh in 'A'..'Z'
             if (!looksLikeTag) {
-                if (skipUntilCloseTag == null) inlineBuf.append('<')
+                if (skipUntilCloseTag == null && suppressedStack.isEmpty()) inlineBuf.append('<')
                 i = lt + 1
                 continue
             }
@@ -1284,7 +1299,7 @@ object EpubStreamingParser {
                 gt++
             }
             if (gt >= len) {
-                if (skipUntilCloseTag == null) appendDecodedText(body.substring(lt))
+                if (skipUntilCloseTag == null && suppressedStack.isEmpty()) appendDecodedText(body.substring(lt))
                 break
             }
 
@@ -1302,6 +1317,25 @@ object EpubStreamingParser {
             if (skipUntilCloseTag != null) {
                 if (isClose && tagName == skipUntilCloseTag) {
                     skipUntilCloseTag = null
+                }
+                continue
+            }
+            if (suppressedStack.isNotEmpty()) {
+                if (isClose) {
+                    val matchIdx = suppressedStack.lastIndexOf(tagName)
+                    if (matchIdx >= 0) {
+                        while (suppressedStack.size > matchIdx) {
+                            suppressedStack.removeAt(suppressedStack.lastIndex)
+                        }
+                    }
+                } else if (!selfClose && tagName !in VOID_HTML_TAGS) {
+                    suppressedStack.add(tagName)
+                }
+                continue
+            }
+            if (!isClose && isSuppressedElement(tagName, attrs)) {
+                if (!selfClose && tagName !in VOID_HTML_TAGS) {
+                    suppressedStack.add(tagName)
                 }
                 continue
             }
@@ -1845,24 +1879,97 @@ object EpubStreamingParser {
         return attrs.contains("footnote", ignoreCase = true)
     }
 
+    private val VOID_HTML_TAGS = setOf(
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+    )
+
     private fun extractOpeningTagAttrs(html: String, tagName: String): String {
-        val openPrefix = "<$tagName"
-        var pos = 0
-        val len = html.length
-        while (pos < len) {
-            val idx = html.indexOf(openPrefix, pos, ignoreCase = true)
-            if (idx < 0) return ""
-            val after = idx + openPrefix.length
-            if (after < len && !html[after].isWhitespace() && html[after] != '>' && html[after] != '/') {
-                pos = after
-                continue
+        var skipRawTag: String? = null
+        var found: String? = null
+        forEachXmlTagEvent(html) { isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, _, _ ->
+            if (found != null) return@forEachXmlTagEvent
+            val rawName = html.substring(nameStart, nameEnd)
+            val local = rawName.substringAfter(':').lowercase()
+            if (skipRawTag != null) {
+                if (isClosing && local == skipRawTag) skipRawTag = null
+                return@forEachXmlTagEvent
             }
-            val gt = html.indexOf('>', after)
-            if (gt < 0) return ""
-            return html.substring(after, gt)
+            if (!isClosing && !isSelfClosing && (local == "script" || local == "style")) {
+                skipRawTag = local
+                return@forEachXmlTagEvent
+            }
+            if (!isClosing && local.equals(tagName, ignoreCase = true)) {
+                found = html.substring(nameEnd, attrsEnd)
+            }
         }
-        return ""
+        return found ?: ""
     }
+
+    private fun extractBodyElement(rawHtml: String): Triple<String, Int, Int>? {
+        var skipRawTag: String? = null
+        var bodyAttrs: String? = null
+        var contentStart = -1
+        var contentEnd = -1
+        var bodyDepth = 0
+        forEachXmlTagEvent(rawHtml) { isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, tagStart, tagEnd ->
+            if (contentEnd >= 0) return@forEachXmlTagEvent
+            val rawName = rawHtml.substring(nameStart, nameEnd)
+            val local = rawName.substringAfter(':').lowercase()
+            if (skipRawTag != null) {
+                if (isClosing && local == skipRawTag) skipRawTag = null
+                return@forEachXmlTagEvent
+            }
+            if (!isClosing && !isSelfClosing && (local == "script" || local == "style")) {
+                skipRawTag = local
+                return@forEachXmlTagEvent
+            }
+            if (local == "body") {
+                if (!isClosing) {
+                    if (bodyAttrs == null) {
+                        bodyAttrs = rawHtml.substring(nameEnd, attrsEnd)
+                        contentStart = tagEnd
+                        if (isSelfClosing) {
+                            contentEnd = tagEnd
+                        } else {
+                            bodyDepth = 1
+                        }
+                    } else if (!isSelfClosing) {
+                        bodyDepth++
+                    }
+                } else if (bodyDepth > 0) {
+                    bodyDepth--
+                    if (bodyDepth == 0) {
+                        contentEnd = tagStart
+                    }
+                }
+            }
+        }
+        val attrs = bodyAttrs ?: return null
+        val end = if (contentEnd >= 0) contentEnd else rawHtml.length
+        return Triple(attrs, contentStart, end)
+    }
+
+    private fun hasInlineDisplayNone(attrs: String): Boolean {
+        val rawStyle = fastAttr(attrs, "style") ?: return false
+        val style = decodeEntities(rawStyle)
+        if (!style.contains("display", ignoreCase = true)) return false
+        var displayNone = false
+        val cleaned = RE_CSS_COMMENT.replace(style, "")
+        for (decl in cleaned.split(';')) {
+            val colon = decl.indexOf(':')
+            if (colon <= 0) continue
+            val prop = decl.substring(0, colon).trim()
+            if (!prop.equals("display", ignoreCase = true)) continue
+            var value = decl.substring(colon + 1).trim()
+            val bangIdx = value.indexOf('!')
+            if (bangIdx >= 0) value = value.substring(0, bangIdx).trim()
+            displayNone = value.equals("none", ignoreCase = true)
+        }
+        return displayNone
+    }
+
+    private fun isSuppressedElement(tagName: String, attrs: String): Boolean =
+        tagName == "template" || (attrs.isNotEmpty() && (hasBooleanAttr(attrs, "hidden") || hasInlineDisplayNone(attrs)))
 
     private fun extractLangAttr(attrs: String): String? {
         if (attrs.isBlank()) return null
@@ -1884,15 +1991,27 @@ object EpubStreamingParser {
         if (attrs.isBlank()) return false
         var pos = 0
         val len = attrs.length
-        val nLen = name.length
         while (pos < len) {
-            val idx = attrs.indexOf(name, pos, ignoreCase = true)
-            if (idx < 0) return false
-            val beforeOk = idx == 0 || attrs[idx - 1].isWhitespace()
-            val after = idx + nLen
-            val afterOk = after >= len || attrs[after].isWhitespace() || attrs[after] == '=' || attrs[after] == '/'
-            if (beforeOk && afterOk) return true
-            pos = after
+            while (pos < len && (attrs[pos].isWhitespace() || attrs[pos] == '/')) pos++
+            if (pos >= len) break
+            val nameStart = pos
+            while (pos < len && !attrs[pos].isWhitespace() && attrs[pos] != '=' && attrs[pos] != '/') pos++
+            val nameEnd = pos
+            val matches = (nameEnd - nameStart == name.length) &&
+                attrs.regionMatches(nameStart, name, 0, name.length, ignoreCase = true)
+            while (pos < len && attrs[pos].isWhitespace()) pos++
+            if (pos < len && attrs[pos] == '=') {
+                pos++
+                while (pos < len && attrs[pos].isWhitespace()) pos++
+                if (pos < len && (attrs[pos] == '"' || attrs[pos] == '\'')) {
+                    val q = attrs[pos++]
+                    val endQ = attrs.indexOf(q, pos)
+                    pos = if (endQ >= 0) endQ + 1 else len
+                } else {
+                    while (pos < len && !attrs[pos].isWhitespace()) pos++
+                }
+            }
+            if (matches) return true
         }
         return false
     }
@@ -1911,6 +2030,21 @@ object EpubStreamingParser {
         while (i < len) {
             val ch = fragment[i]
             if (ch == '<') {
+                if (fragment.startsWith("<!--", i)) {
+                    val endComment = fragment.indexOf("-->", i + 4)
+                    i = if (endComment >= 0) endComment + 3 else len
+                    continue
+                }
+                if (fragment.startsWith("<![CDATA[", i)) {
+                    val endCdata = fragment.indexOf("]]>", i + 9)
+                    if (endCdata >= 0) {
+                        appendCollapsedWhitespace(sb, fragment.substring(i + 9, endCdata))
+                        i = endCdata + 3
+                    } else {
+                        i = len
+                    }
+                    continue
+                }
                 val nextCh = if (i + 1 < len) fragment[i + 1] else ' '
                 val looksLikeTag = nextCh == '/' || nextCh == '!' || nextCh == '?' || nextCh in 'a'..'z' || nextCh in 'A'..'Z'
                 val closeIdx = if (looksLikeTag) fragment.indexOf('>', i + 1) else -1
@@ -2044,11 +2178,12 @@ object EpubStreamingParser {
         spineIndexByHref: Map<String, Int>,
         spineIndexByHrefLower: Map<String, Int>,
     ): List<TocEntry> {
-        val navMatch = RE_NAV_TOC_OPEN.find(navHtml) ?: return emptyList()
+        val cleanNavHtml = stripXmlCommentsOutsideCdata(navHtml)
+        val navMatch = RE_NAV_TOC_OPEN.find(cleanNavHtml) ?: return emptyList()
         val navStart = navMatch.range.first
-        val navEnd = navHtml.indexOf("</nav>", navMatch.range.last + 1, ignoreCase = true)
-            .let { if (it > navStart) it else navHtml.length }
-        val section = navHtml.substring(navStart, navEnd)
+        val navEnd = findCloseTagOutsideSpecial(cleanNavHtml, navMatch.range.last + 1, "</nav>")
+            .let { if (it > navStart) it else cleanNavHtml.length }
+        val section = cleanNavHtml.substring(navStart, navEnd)
 
         val result = ArrayList<TocEntry>(128)
         var depth = -1
@@ -2080,9 +2215,11 @@ object EpubStreamingParser {
         spineIndexByHref: Map<String, Int>,
         spineIndexByHrefLower: Map<String, Int>,
     ): List<PrintPageEntry> {
-        val mOpen = RE_NAV_PAGELIST_OPEN.find(navHtml) ?: return emptyList()
-        val end = navHtml.indexOf("</nav>", mOpen.range.last + 1, ignoreCase = true).let { if (it > mOpen.range.first) it else navHtml.length }
-        val section = navHtml.substring(mOpen.range.first, end)
+        val cleanNavHtml = stripXmlCommentsOutsideCdata(navHtml)
+        val mOpen = RE_NAV_PAGELIST_OPEN.find(cleanNavHtml) ?: return emptyList()
+        val end = findCloseTagOutsideSpecial(cleanNavHtml, mOpen.range.last + 1, "</nav>")
+            .let { if (it > mOpen.range.first) it else cleanNavHtml.length }
+        val section = cleanNavHtml.substring(mOpen.range.first, end)
         val out = ArrayList<PrintPageEntry>()
         for (m in RE_NAV_OL_TOKEN.findAll(section)) {
             if (m.value.startsWith("<ol", true) || m.value.startsWith("</ol", true)) continue
@@ -2103,9 +2240,11 @@ object EpubStreamingParser {
         spineIndexByHref: Map<String, Int>,
         spineIndexByHrefLower: Map<String, Int>,
     ): List<LandmarkEntry> {
-        val mOpen = RE_NAV_LANDMARKS_OPEN.find(navHtml) ?: return emptyList()
-        val end = navHtml.indexOf("</nav>", mOpen.range.last + 1, ignoreCase = true).let { if (it > mOpen.range.first) it else navHtml.length }
-        val section = navHtml.substring(mOpen.range.first, end)
+        val cleanNavHtml = stripXmlCommentsOutsideCdata(navHtml)
+        val mOpen = RE_NAV_LANDMARKS_OPEN.find(cleanNavHtml) ?: return emptyList()
+        val end = findCloseTagOutsideSpecial(cleanNavHtml, mOpen.range.last + 1, "</nav>")
+            .let { if (it > mOpen.range.first) it else cleanNavHtml.length }
+        val section = cleanNavHtml.substring(mOpen.range.first, end)
         val out = ArrayList<LandmarkEntry>()
         for (m in RE_NAV_OL_TOKEN.findAll(section)) {
             if (m.value.startsWith("<ol", true) || m.value.startsWith("</ol", true)) continue
@@ -2128,41 +2267,63 @@ object EpubStreamingParser {
         spineIndexByHref: Map<String, Int>,
         spineIndexByHrefLower: Map<String, Int>,
     ): List<TocEntry> {
-        val navMapOpen = RE_NCX_NAVMAP_OPEN.find(ncxXml)
-        val navMapSection = if (navMapOpen != null) {
-            val navMapClose = RE_NCX_NAVMAP_CLOSE.find(ncxXml, navMapOpen.range.last + 1)
-            val end = navMapClose?.range?.first ?: ncxXml.length
-            ncxXml.substring(navMapOpen.range.first, end)
-        } else {
-            ncxXml
-        }
         val result = ArrayList<TocEntry>(256)
+        var navMapDepth = 0
+        var seenNavMap = false
+        var navMapClosed = false
         var depth = 0
+        var textStart = -1
         var pendingLabel: String? = null
-        for (m in RE_NCX_TOKEN.findAll(navMapSection)) {
-            when {
-                m.groups[1] != null -> {
-                    depth = (depth - 1).coerceAtLeast(0)
-                    pendingLabel = null
+        forEachXmlTagEvent(ncxXml) { isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, tagStart, tagEnd ->
+            if (navMapClosed) return@forEachXmlTagEvent
+            val local = ncxXml.substring(nameStart, nameEnd).substringAfter(':').lowercase()
+            if (local == "navmap") {
+                if (!isClosing && !isSelfClosing) {
+                    seenNavMap = true
+                    navMapDepth++
+                } else if (isClosing && navMapDepth > 0) {
+                    navMapDepth--
+                    if (navMapDepth == 0) navMapClosed = true
                 }
-                m.groups[2] != null -> {
-                    depth++
-                    pendingLabel = null
-                }
-                m.groups[3] != null -> {
-                    pendingLabel = decodeEntities(m.groups[3]!!.value).trim()
-                }
-                m.groups[4] != null -> {
-                    val label = pendingLabel
-                    val rawSrc = fastAttr(m.groups[4]!!.value, "src")
-                    if (!label.isNullOrEmpty() && !rawSrc.isNullOrBlank()) {
-                        val (rawPath, fragment) = splitRawHref(rawSrc)
-                        val resolved = resolvePath(ncxDir, rawPath)
-                        val spineIdx = spineIndexByHref[resolved] ?: spineIndexByHrefLower[resolved.lowercase()] ?: -1
-                        val fullHref = if (fragment != null) "$resolved#$fragment" else resolved
-                        result.add(TocEntry(label, fullHref, spineIdx, (depth - 1).coerceAtLeast(0), fragment = fragment))
+                return@forEachXmlTagEvent
+            }
+            if (seenNavMap && navMapDepth == 0) return@forEachXmlTagEvent
+            when (local) {
+                "navpoint" -> {
+                    if (isClosing) {
+                        depth = (depth - 1).coerceAtLeast(0)
+                        pendingLabel = null
+                        textStart = -1
+                    } else if (!isSelfClosing) {
+                        depth++
+                        pendingLabel = null
+                        textStart = -1
                     }
-                    pendingLabel = null
+                }
+                "text" -> {
+                    if (depth > 0) {
+                        if (!isClosing && !isSelfClosing) {
+                            textStart = tagEnd
+                        } else if (isClosing && textStart >= 0) {
+                            pendingLabel = extractXmlTextContent(ncxXml.substring(textStart, tagStart))
+                            textStart = -1
+                        }
+                    }
+                }
+                "content" -> {
+                    if (!isClosing && depth > 0) {
+                        val label = pendingLabel
+                        val rawAttrs = ncxXml.substring(nameEnd, attrsEnd)
+                        val rawSrc = fastAttr(rawAttrs, "src")
+                        if (!label.isNullOrEmpty() && !rawSrc.isNullOrBlank()) {
+                            val (rawPath, fragment) = splitRawHref(rawSrc)
+                            val resolved = resolvePath(ncxDir, rawPath)
+                            val spineIdx = spineIndexByHref[resolved] ?: spineIndexByHrefLower[resolved.lowercase()] ?: -1
+                            val fullHref = if (fragment != null) "$resolved#$fragment" else resolved
+                            result.add(TocEntry(label, fullHref, spineIdx, (depth - 1).coerceAtLeast(0), fragment = fragment))
+                        }
+                        pendingLabel = null
+                    }
                 }
             }
         }
@@ -2175,43 +2336,68 @@ object EpubStreamingParser {
         spineIndexByHref: Map<String, Int>,
         spineIndexByHrefLower: Map<String, Int>,
     ): List<PrintPageEntry> {
-        val mOpen = RE_NCX_PAGELIST_OPEN.find(ncxXml) ?: return emptyList()
-        val mClose = RE_NCX_PAGELIST_CLOSE.find(ncxXml, mOpen.range.last + 1)
-        val end = mClose?.range?.first ?: ncxXml.length
-        val section = ncxXml.substring(mOpen.range.first, end)
-
         val out = ArrayList<PrintPageEntry>()
+        var pageListDepth = 0
+        var pageListClosed = false
         var inTarget = false
         var fallbackValue: String? = null
+        var textStart = -1
         var pendingLabel: String? = null
-        for (m in RE_NCX_PAGETARGET_TOKEN.findAll(section)) {
-            when {
-                m.groups[1] != null -> {
-                    inTarget = false
-                    fallbackValue = null
-                    pendingLabel = null
+        forEachXmlTagEvent(ncxXml) { isClosing, isSelfClosing, nameStart, nameEnd, attrsEnd, tagStart, tagEnd ->
+            if (pageListClosed) return@forEachXmlTagEvent
+            val local = ncxXml.substring(nameStart, nameEnd).substringAfter(':').lowercase()
+            if (local == "pagelist") {
+                if (!isClosing && !isSelfClosing) {
+                    pageListDepth++
+                } else if (isClosing && pageListDepth > 0) {
+                    pageListDepth--
+                    if (pageListDepth == 0) pageListClosed = true
                 }
-                m.groups[2] != null -> {
-                    inTarget = true
-                    fallbackValue = fastAttr(m.groups[2]!!.value, "value")
-                        ?.let { decodeEntities(it).trim() }
-                        ?.takeIf { it.isNotEmpty() }
-                    pendingLabel = null
-                }
-                inTarget && m.groups[3] != null -> {
-                    pendingLabel = decodeEntities(m.groups[3]!!.value).trim().takeIf { it.isNotEmpty() }
-                }
-                inTarget && m.groups[4] != null -> {
-                    val label = pendingLabel ?: fallbackValue
-                    val rawSrc = fastAttr(m.groups[4]!!.value, "src")
-                    if (!label.isNullOrEmpty() && !rawSrc.isNullOrBlank()) {
-                        val (rawPath, fragment) = splitRawHref(rawSrc)
-                        val resolved = resolvePath(ncxDir, rawPath)
-                        val spineIdx = spineIndexByHref[resolved] ?: spineIndexByHrefLower[resolved.lowercase()] ?: -1
-                        val fullHref = if (fragment != null) "$resolved#$fragment" else resolved
-                        out.add(PrintPageEntry(label, fullHref, spineIdx, fragment))
+                return@forEachXmlTagEvent
+            }
+            if (pageListDepth == 0) return@forEachXmlTagEvent
+            when (local) {
+                "pagetarget" -> {
+                    if (isClosing) {
+                        inTarget = false
+                        fallbackValue = null
+                        pendingLabel = null
+                        textStart = -1
+                    } else if (!isSelfClosing) {
+                        inTarget = true
+                        val rawAttrs = ncxXml.substring(nameEnd, attrsEnd)
+                        fallbackValue = fastAttr(rawAttrs, "value")
+                            ?.let { decodeEntities(it).trim() }
+                            ?.takeIf { it.isNotEmpty() }
+                        pendingLabel = null
+                        textStart = -1
                     }
-                    pendingLabel = null
+                }
+                "text" -> {
+                    if (inTarget) {
+                        if (!isClosing && !isSelfClosing) {
+                            textStart = tagEnd
+                        } else if (isClosing && textStart >= 0) {
+                            pendingLabel = extractXmlTextContent(ncxXml.substring(textStart, tagStart))
+                                .takeIf { it.isNotEmpty() }
+                            textStart = -1
+                        }
+                    }
+                }
+                "content" -> {
+                    if (!isClosing && inTarget) {
+                        val label = pendingLabel ?: fallbackValue
+                        val rawAttrs = ncxXml.substring(nameEnd, attrsEnd)
+                        val rawSrc = fastAttr(rawAttrs, "src")
+                        if (!label.isNullOrEmpty() && !rawSrc.isNullOrBlank()) {
+                            val (rawPath, fragment) = splitRawHref(rawSrc)
+                            val resolved = resolvePath(ncxDir, rawPath)
+                            val spineIdx = spineIndexByHref[resolved] ?: spineIndexByHrefLower[resolved.lowercase()] ?: -1
+                            val fullHref = if (fragment != null) "$resolved#$fragment" else resolved
+                            out.add(PrintPageEntry(label, fullHref, spineIdx, fragment))
+                        }
+                        pendingLabel = null
+                    }
                 }
             }
         }
@@ -2747,8 +2933,22 @@ object EpubStreamingParser {
 
     private fun findAttrValue(xml: String, name: String): String? = fastAttr(xml, name)
 
-    private fun hasToken(props: String, token: String): Boolean =
-        props.split(' ').any { it.equals(token, ignoreCase = true) }
+    private fun hasToken(props: String, token: String): Boolean {
+        if (props.isEmpty() || token.isEmpty()) return false
+        val text = if ('&' in props) decodeEntities(props) else props
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            while (i < n && text[i].isWhitespace()) i++
+            if (i >= n) break
+            val start = i
+            while (i < n && !text[i].isWhitespace()) i++
+            if (i - start == token.length && text.regionMatches(start, token, 0, token.length, ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
 
     private fun extractTagText(xml: String, tagName: String): String? {
         val open = xml.indexOf("<$tagName", ignoreCase = true)
@@ -2897,6 +3097,7 @@ object EpubStreamingParser {
         """(</(?:[a-zA-Z_][\w.-]*:)?pageTarget\s*>)|<(?:[a-zA-Z_][\w.-]*:)?pageTarget\b([^>]*)>|<(?:[a-zA-Z_][\w.-]*:)?text\b[^>]*>(.*?)</(?:[a-zA-Z_][\w.-]*:)?text\s*>|<(?:[a-zA-Z_][\w.-]*:)?content\b([^>]*)/?>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
     )
+    private val RE_CSS_COMMENT = Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL)
     private val RE_DECLARED_CHARSET = Regex("""(?:encoding|charset)\s*=\s*["']?([A-Za-z0-9._-]+)""", RegexOption.IGNORE_CASE)
     private val RE_ENTITY = Regex("&(#x?[0-9a-fA-F]+|[a-zA-Z]+);")
 
@@ -2999,13 +3200,15 @@ object EpubStreamingParser {
     fun splitRawHref(rawHref: String): Pair<String, String?> {
         val unescaped = decodeEntities(rawHref).trim()
         val hashIdx = unescaped.indexOf('#')
-        return if (hashIdx >= 0) {
-            val path = decodeHref(unescaped.substring(0, hashIdx))
-            val frag = decodeHref(unescaped.substring(hashIdx + 1)).takeIf { it.isNotBlank() }
-            path to frag
+        val beforeHash = if (hashIdx >= 0) unescaped.substring(0, hashIdx) else unescaped
+        val frag = if (hashIdx >= 0) {
+            decodeHref(unescaped.substring(hashIdx + 1)).takeIf { it.isNotBlank() }
         } else {
-            decodeHref(unescaped) to null
+            null
         }
+        val queryIdx = beforeHash.indexOf('?')
+        val rawPath = if (queryIdx >= 0) beforeHash.substring(0, queryIdx) else beforeHash
+        return decodeHref(rawPath) to frag
     }
 
     /**
