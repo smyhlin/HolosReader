@@ -905,14 +905,14 @@ object OptionalServerDictionaryClient {
         return sb.toString()
     }
 
-    private data class ParsedServerResponse(
+    internal data class ParsedServerResponse(
         val result: DictionaryLookupResult,
         val sourceId: String,
         val sourceVersion: String,
         val translationText: String,
     )
 
-    private fun parseServerResponse(
+    internal fun parseServerResponse(
         body: String,
         disclosure: ServerLookupDisclosure,
         providerLabel: String,
@@ -956,7 +956,11 @@ object OptionalServerDictionaryClient {
             val hasDisplayableContent = if (disclosure.mode == DictionaryLookupMode.TRANSLATE) {
                 trans.isNotEmpty()
             } else {
-                def.isNotEmpty() || trans.isNotEmpty() || ex.isNotEmpty()
+                // R872: In Lookup mode, preserve an exact stressed headword row that carries
+                // stress + part of speech even when descriptive fields are blank, so a different
+                // stress sense (e.g. замо́к) does not silently replace the requested stress (за́мок).
+                def.isNotEmpty() || trans.isNotEmpty() || ex.isNotEmpty() ||
+                    (UkrainianMorphology.COMBINING_ACUTE in stressed && pos.isNotEmpty())
             }
             if (headword.isNotEmpty() && hasDisplayableContent) {
                 entries.add(
