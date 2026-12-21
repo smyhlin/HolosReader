@@ -92,7 +92,9 @@ object CustomVoiceLoader {
                     val name = entry.name
                     if (name.endsWith("/data/0") || name == "data/0") {
                         val raw = readBounded(zis, MAX_ENTRY_BYTES)
-                        require(raw.size >= EXPECTED_BYTES) {
+                        // R822: Require exact 256-float32 (1,024-byte) storage so 512-float or 256-float64
+                        // archives are never silently truncated into an incompatible voice vector.
+                        require(raw.size == EXPECTED_BYTES) {
                             "Неочікуваний розмір тензора у .pt файлі (${raw.size} байт, очікується $EXPECTED_BYTES)"
                         }
                         return readFloatsLE(raw, 0)

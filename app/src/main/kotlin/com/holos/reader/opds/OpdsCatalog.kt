@@ -411,7 +411,11 @@ private fun normalizeOpdsFilterText(text: String): String =
 private fun tokenizeOpdsFilter(query: String): List<String> =
     normalizeOpdsFilterText(query.trim()).split(Regex("\\s+")).filter { it.isNotEmpty() }
 
-internal fun filterOpdsEntries(entries: List<OpdsEntry>, query: String): List<OpdsEntry> {
+internal fun filterOpdsEntries(
+    entries: List<OpdsEntry>,
+    query: String,
+    isSeriesView: Boolean = false,
+): List<OpdsEntry> {
     val tokens = tokenizeOpdsFilter(query)
     if (tokens.isEmpty()) return entries
     return entries.filter { entry ->
@@ -420,9 +424,21 @@ internal fun filterOpdsEntries(entries: List<OpdsEntry>, query: String): List<Op
             entry.authors.forEach { append(it).append(' ') }
             entry.summary?.let { append(it).append(' ') }
             entry.series?.let { append(it).append(' ') }
+            entry.seriesPosition?.let { append(it).append(' ') }
             entry.section?.let { append(it).append(' ') }
             entry.language?.let { append(it).append(' ') }
             entry.acquisitionTitle?.let { append(it).append(' ') }
+            // R816: Include displayed localized volume labels when filtering inside a series view.
+            if (isSeriesView) {
+                val parsed = parseOpdsVolume(entry)
+                val volNum = parsed?.volumeNumber
+                if (volNum != null) {
+                    val formatted = formatOpdsVolumeNumber(volNum)
+                    append("Volume ").append(formatted).append(' ')
+                    append("Том ").append(formatted).append(' ')
+                }
+                parsed?.volumeSuffix?.takeIf(String::isNotBlank)?.let { append(it).append(' ') }
+            }
         })
         tokens.all { it in haystack }
     }
@@ -443,8 +459,12 @@ internal fun filterOpdsUnsupportedEntries(
     }
 }
 
-internal fun filterOpdsFeedPage(feed: OpdsFeed, query: String): OpdsFilteredPage = OpdsFilteredPage(
-    entries = filterOpdsEntries(feed.entries, query),
+internal fun filterOpdsFeedPage(
+    feed: OpdsFeed,
+    query: String,
+    isSeriesView: Boolean = false,
+): OpdsFilteredPage = OpdsFilteredPage(
+    entries = filterOpdsEntries(feed.entries, query, isSeriesView = isSeriesView),
     unsupported = filterOpdsUnsupportedEntries(feed.unsupported, query),
 )
 

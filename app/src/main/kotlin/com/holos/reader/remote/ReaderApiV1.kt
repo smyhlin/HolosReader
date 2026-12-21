@@ -315,6 +315,11 @@ internal class ReaderApiV1(
         // Snapshot network cost once per passage/block boundary so mid-block playback never oscillates codecs.
         val blockNetworkCost = liveNetworkCost()
         var emittedOpusInBlock = false
+        // R835: Once a block falls back to PCM (or restarts under one-time Data Saver PCM approval),
+        // keep all remaining segments of that block on PCM without re-probing Opus.
+        var blockLockedToPcm = allowMeteredPcmFallback &&
+            liveTransportPolicy == LiveTransportPolicy.DATA_SAVER &&
+            blockNetworkCost == NetworkCost.METERED
         val fullPreparedText = coalesced.joinToString(" ") { it.first }
         val segPreparedOffsets = IntArray(coalesced.size)
         run {
@@ -438,6 +443,7 @@ internal class ReaderApiV1(
                 deviceHasOpusDecoder = deviceHasOpusDecoder,
                 allowPcmFallback = !emittedOpusInBlock,
                 allowMeteredPcmFallback = allowMeteredPcmFallback,
+                forcePcmForBlock = blockLockedToPcm,
                 onEffectiveTransport = onEffectiveTransport,
                 onTransportStats = onTransportStats,
                 narrationControl = ctrl,
@@ -486,7 +492,7 @@ internal class ReaderApiV1(
                 onLiveTimingInvalid = {
                     if (!blockTimingInvalidated) emitInvalidatedBlockTrack()
                 })
-            if (usedOpus) emittedOpusInBlock = true
+            if (usedOpus) emittedOpusInBlock = true else blockLockedToPcm = true
         }
         return true
     }
@@ -681,6 +687,7 @@ internal class ReaderApiV1(
         deviceHasOpusDecoder: () -> Boolean = { OggOpusLiveDecoder.isOpusDecoderAvailable() },
         allowPcmFallback: Boolean = true,
         allowMeteredPcmFallback: Boolean = false,
+        forcePcmForBlock: Boolean = false,
         onEffectiveTransport: ((EffectiveLiveTransport) -> Unit)? = null,
         onTransportStats: ((LiveAudioFormat, Long) -> Unit)? = null,
         narrationControl: ReaderNarrationControl? = null,
@@ -696,13 +703,17 @@ internal class ReaderApiV1(
         require(speed in 0.5f..2.5f)
         val serverSupportsOpus = voice.supportsOggOpus &&
             (voice.sampleRate == 24000 || voice.sampleRate == 48000)
-        val decision = ReaderOpusNegotiator.chooseLiveFormat(
-            policy = liveTransportPolicy,
-            serverSupportsOpus = serverSupportsOpus,
-            deviceHasOpusDecoder = deviceHasOpusDecoder(),
-            networkCost = blockNetworkCost,
-            allowMeteredPcmFallback = allowMeteredPcmFallback,
-        )
+        val decision = if (forcePcmForBlock) {
+            LiveFormatDecision.Selected(LiveAudioFormat.PCM_S16LE, fellBackToPcm = true)
+        } else {
+            ReaderOpusNegotiator.chooseLiveFormat(
+                policy = liveTransportPolicy,
+                serverSupportsOpus = serverSupportsOpus,
+                deviceHasOpusDecoder = deviceHasOpusDecoder(),
+                networkCost = blockNetworkCost,
+                allowMeteredPcmFallback = allowMeteredPcmFallback,
+            )
+        }
         val selected = when (decision) {
             is LiveFormatDecision.Blocked -> throw ReaderApiException(
                 ReaderApiProblem.OPUS_DATA_SAVER_BLOCKED,
@@ -1590,6 +1601,10 @@ internal class ReaderApiV1(
                         throw ReaderApiException(problem, status)
                     }
                     405 -> throw ReaderApiException(ReaderApiProblem.INCOMPATIBLE, status)
+                    409 -> {
+                        val code = connection.readJsonErrorCode(cancel)
+                        throw ReaderApiException(ReaderApiProblem.SERVER, status, errorCode = code)
+                    }
                     412 -> throw ReaderApiException(ReaderApiProblem.RECIPE_CHANGED, status)
                     422 -> {
                         val code = connection.readJsonErrorCode(cancel)
