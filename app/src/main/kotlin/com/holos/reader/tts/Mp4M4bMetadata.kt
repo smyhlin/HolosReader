@@ -65,7 +65,13 @@ object Mp4M4bMetadata {
     /**
      * Rewrites [inputMp4] into [outputM4b] with `M4B ` brand, `chpl` chapters, and `meta/ilst` tags.
      */
-    fun writeMetadata(inputMp4: File, outputM4b: File, spec: MetadataSpec) {
+    fun writeMetadata(
+        inputMp4: File,
+        outputM4b: File,
+        spec: MetadataSpec,
+        cancelled: java.util.concurrent.atomic.AtomicBoolean? = null,
+    ) {
+        if (cancelled?.get() == true) return
         val boxes = scanTopLevelBoxes(inputMp4)
         val moovBox = boxes.firstOrNull { it.type == "moov" }
             ?: throw IOException("MP4 missing moov box")
@@ -104,6 +110,7 @@ object Mp4M4bMetadata {
             outputM4b.outputStream().buffered(65536).use { out ->
                 val buf = ByteArray(65536)
                 for (box in boxes) {
+                    if (cancelled?.get() == true) return
                     when (box.type) {
                         "ftyp" -> {
                             val ftypBytes = ByteArray(box.size.toInt())
@@ -122,6 +129,7 @@ object Mp4M4bMetadata {
                             src.seek(box.offset)
                             var remaining = box.size
                             while (remaining > 0L) {
+                                if (cancelled?.get() == true) return
                                 val toRead = minOf(remaining, buf.size.toLong()).toInt()
                                 val n = src.read(buf, 0, toRead)
                                 if (n <= 0) throw IOException("Unexpected EOF copying box ${box.type}")
@@ -196,6 +204,17 @@ object Mp4M4bMetadata {
             }
         }
 
+        // R839: Read QuickTime chapter track when Nero chpl is absent or capped at 255 entries
+        val qtChapters = parseQuickTimeChapters(file, moovBytes, moov.headerSize)
+        val effectiveChapters = if (qtChapters.size > chapters.size) qtChapters else chapters
+
+        // R874: For fragmented MP4s with mvhd duration == 0, compute duration from mvex/mehd or moof/trun
+        var effectiveDurationMs = durationMs
+        if (effectiveDurationMs == null || effectiveDurationMs <= 0L) {
+            val fragDur = parseFragmentedDurationMs(file, boxes, moovBytes, moov.headerSize)
+            if (fragDur != null && fragDur > 0L) effectiveDurationMs = fragDur
+        }
+
         return ParsedMetadata(
             majorBrand = majorBrand,
             title = title,
@@ -203,9 +222,9 @@ object Mp4M4bMetadata {
             album = album,
             comment = comment,
             encoder = encoder,
-            chapters = chapters,
+            chapters = effectiveChapters,
             freeformTags = freeform,
-            durationMs = durationMs,
+            durationMs = effectiveDurationMs,
             coverArtBytes = coverArtBytes,
             coverArtMimeType = coverArtMimeType,
         )
@@ -512,5 +531,330 @@ object Mp4M4bMetadata {
             end--
         }
         return raw.copyOf(end)
+    }
+
+    private fun parseQuickTimeChapters(file: File, moovBytes: ByteArray, moovHeaderSize: Int): List<ChapterMark> {
+        // 1. Find chapter track ID referenced by tref/chap in any trak
+        val chapTrackIds = LinkedHashSet<Long>()
+        val traks = ArrayList<Pair<Int, Int>>()
+        forEachChildBox(moovBytes, moovHeaderSize, moovBytes.size) { type, start, end ->
+            if (type == "trak") {
+                traks.add(start to end)
+                forEachChildBox(moovBytes, start, end) { tType, tStart, tEnd ->
+                    if (tType == "tref") {
+                        forEachChildBox(moovBytes, tStart, tEnd) { rType, rStart, rEnd ->
+                            if (rType == "chap" && rEnd - rStart >= 4) {
+                                chapTrackIds.add(readUInt32(moovBytes, rStart))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (chapTrackIds.isEmpty()) return emptyList()
+
+        // 2. Locate the referenced chapter trak and extract mdhd timescale + stbl tables
+        for ((tStart, tEnd) in traks) {
+            var trackId = -1L
+            var timescale = 0L
+            var sttsRange: Pair<Int, Int>? = null
+            var stszRange: Pair<Int, Int>? = null
+            var stscRange: Pair<Int, Int>? = null
+            var stcoRange: Pair<Int, Int>? = null
+            var co64Range: Pair<Int, Int>? = null
+            forEachChildBox(moovBytes, tStart, tEnd) { cType, cStart, cEnd ->
+                when (cType) {
+                    "tkhd" -> {
+                        if (cEnd - cStart >= 24) {
+                            val v = moovBytes[cStart].toInt() and 0xFF
+                            trackId = if (v == 1 && cEnd - cStart >= 24) readUInt32(moovBytes, cStart + 20)
+                            else readUInt32(moovBytes, cStart + 12)
+                        }
+                    }
+                    "mdia" -> {
+                        forEachChildBox(moovBytes, cStart, cEnd) { mType, mStart, mEnd ->
+                            when (mType) {
+                                "mdhd" -> {
+                                    if (mEnd - mStart >= 20) {
+                                        val v = moovBytes[mStart].toInt() and 0xFF
+                                        timescale = if (v == 1 && mEnd - mStart >= 24) readUInt32(moovBytes, mStart + 20)
+                                        else readUInt32(moovBytes, mStart + 12)
+                                    }
+                                }
+                                "minf" -> {
+                                    forEachChildBox(moovBytes, mStart, mEnd) { miType, miStart, miEnd ->
+                                        if (miType == "stbl") {
+                                            forEachChildBox(moovBytes, miStart, miEnd) { sType, sStart, sEnd ->
+                                                when (sType) {
+                                                    "stts" -> sttsRange = sStart to sEnd
+                                                    "stsz" -> stszRange = sStart to sEnd
+                                                    "stsc" -> stscRange = sStart to sEnd
+                                                    "stco" -> stcoRange = sStart to sEnd
+                                                    "co64" -> co64Range = sStart to sEnd
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (trackId !in chapTrackIds || timescale <= 0L) continue
+            val stts = sttsRange ?: continue
+            val stsz = stszRange ?: continue
+            val stsc = stscRange ?: continue
+
+            // Parse stts -> sample durations
+            if (stts.second - stts.first < 8) continue
+            val sttsCount = readUInt32(moovBytes, stts.first + 4).toInt().coerceAtMost(10_000)
+            val sampleDurations = ArrayList<Long>()
+            var p = stts.first + 8
+            for (i in 0 until sttsCount) {
+                if (p + 8 > stts.second) break
+                val cnt = readUInt32(moovBytes, p).toInt().coerceAtMost(10_000)
+                val delta = readUInt32(moovBytes, p + 4)
+                repeat(cnt) { if (sampleDurations.size < 10_000) sampleDurations.add(delta) }
+                p += 8
+            }
+
+            // Parse stsz -> sample sizes
+            if (stsz.second - stsz.first < 12) continue
+            val uniformSize = readUInt32(moovBytes, stsz.first + 4).toInt()
+            val sampleCount = readUInt32(moovBytes, stsz.first + 8).toInt().coerceAtMost(10_000)
+            val sampleSizes = IntArray(sampleCount)
+            if (uniformSize > 0) {
+                sampleSizes.fill(uniformSize)
+            } else {
+                var sp = stsz.first + 12
+                for (i in 0 until sampleCount) {
+                    if (sp + 4 > stsz.second) break
+                    sampleSizes[i] = readUInt32(moovBytes, sp).toInt()
+                    sp += 4
+                }
+            }
+
+            // Parse stco / co64 -> chunk offsets
+            val chunkOffsets = ArrayList<Long>()
+            if (stcoRange != null && stcoRange!!.second - stcoRange!!.first >= 8) {
+                val n = readUInt32(moovBytes, stcoRange!!.first + 4).toInt().coerceAtMost(10_000)
+                var cp = stcoRange!!.first + 8
+                for (i in 0 until n) {
+                    if (cp + 4 > stcoRange!!.second) break
+                    chunkOffsets.add(readUInt32(moovBytes, cp))
+                    cp += 4
+                }
+            } else if (co64Range != null && co64Range!!.second - co64Range!!.first >= 8) {
+                val n = readUInt32(moovBytes, co64Range!!.first + 4).toInt().coerceAtMost(10_000)
+                var cp = co64Range!!.first + 8
+                for (i in 0 until n) {
+                    if (cp + 8 > co64Range!!.second) break
+                    chunkOffsets.add(ByteBuffer.wrap(moovBytes, cp, 8).order(ByteOrder.BIG_ENDIAN).long)
+                    cp += 8
+                }
+            }
+            if (chunkOffsets.isEmpty()) continue
+
+            // Parse stsc -> samples per chunk
+            if (stsc.second - stsc.first < 8) continue
+            val stscCount = readUInt32(moovBytes, stsc.first + 4).toInt().coerceAtMost(10_000)
+            val stscEntries = ArrayList<Pair<Int, Int>>(stscCount)
+            var scp = stsc.first + 8
+            for (i in 0 until stscCount) {
+                if (scp + 12 > stsc.second) break
+                val firstChunk = readUInt32(moovBytes, scp).toInt()
+                val spc = readUInt32(moovBytes, scp + 4).toInt()
+                stscEntries.add(firstChunk to spc)
+                scp += 12
+            }
+            if (stscEntries.isEmpty()) continue
+
+            // Map each sample index to its file offset
+            val sampleOffsets = LongArray(sampleCount) { -1L }
+            var sIdx = 0
+            for (cIdx in chunkOffsets.indices) {
+                if (sIdx >= sampleCount) break
+                val chunkNum1 = cIdx + 1
+                var spc = stscEntries[0].second
+                for (e in stscEntries) {
+                    if (e.first <= chunkNum1) spc = e.second else break
+                }
+                var off = chunkOffsets[cIdx]
+                for (k in 0 until spc) {
+                    if (sIdx >= sampleCount) break
+                    sampleOffsets[sIdx] = off
+                    off += sampleSizes[sIdx].coerceAtLeast(0)
+                    sIdx++
+                }
+            }
+
+            // Read QuickTime text samples from file
+            val result = ArrayList<ChapterMark>(sampleCount)
+            val fileLen = file.length()
+            RandomAccessFile(file, "r").use { raf ->
+                var accTicks = 0L
+                for (i in 0 until sampleCount) {
+                    val off = sampleOffsets[i]
+                    val sz = sampleSizes[i]
+                    if (off < 0L || sz < 2 || off + sz > fileLen || sz > 65_536) {
+                        accTicks += sampleDurations.getOrElse(i) { 0L }
+                        continue
+                    }
+                    val buf = ByteArray(sz)
+                    raf.seek(off)
+                    raf.readFully(buf)
+                    val textLen = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
+                    val safeLen = textLen.coerceIn(0, sz - 2)
+                    val title = String(buf, 2, safeLen, Charsets.UTF_8).trim()
+                    val start100ns = (accTicks * 10_000_000L) / timescale
+                    result.add(ChapterMark(startTime100ns = start100ns, title = title.ifBlank { "Chapter ${i + 1}" }))
+                    accTicks += sampleDurations.getOrElse(i) { 0L }
+                }
+            }
+            if (result.isNotEmpty()) return result
+        }
+        return emptyList()
+    }
+
+    private fun parseFragmentedDurationMs(
+        file: File,
+        boxes: List<TopBox>,
+        moovBytes: ByteArray,
+        moovHeaderSize: Int,
+    ): Long? {
+        var mvhdTimescale = 0L
+        var mehdDuration = 0L
+        val trackTimescales = HashMap<Long, Long>()
+        val trexDefaultDurations = HashMap<Long, Long>()
+        var audioTrackId: Long? = null
+
+        forEachChildBox(moovBytes, moovHeaderSize, moovBytes.size) { type, start, end ->
+            when (type) {
+                "mvhd" -> {
+                    if (end - start >= 20) {
+                        val v = moovBytes[start].toInt() and 0xFF
+                        mvhdTimescale = if (v == 1 && end - start >= 24) readUInt32(moovBytes, start + 20)
+                        else readUInt32(moovBytes, start + 12)
+                    }
+                }
+                "mvex" -> {
+                    forEachChildBox(moovBytes, start, end) { mType, mStart, mEnd ->
+                        if (mType == "mehd" && mEnd - mStart >= 8) {
+                            val v = moovBytes[mStart].toInt() and 0xFF
+                            mehdDuration = if (v == 1 && mEnd - mStart >= 12) {
+                                ByteBuffer.wrap(moovBytes, mStart + 4, 8).order(ByteOrder.BIG_ENDIAN).long
+                            } else {
+                                readUInt32(moovBytes, mStart + 4)
+                            }
+                        } else if (mType == "trex" && mEnd - mStart >= 24) {
+                            val tid = readUInt32(moovBytes, mStart + 4)
+                            val defDur = readUInt32(moovBytes, mStart + 12)
+                            trexDefaultDurations[tid] = defDur
+                        }
+                    }
+                }
+                "trak" -> {
+                    var tid = -1L
+                    var ts = 0L
+                    var isAudio = false
+                    forEachChildBox(moovBytes, start, end) { tType, tStart, tEnd ->
+                        if (tType == "tkhd" && tEnd - tStart >= 20) {
+                            val v = moovBytes[tStart].toInt() and 0xFF
+                            tid = if (v == 1 && tEnd - tStart >= 24) readUInt32(moovBytes, tStart + 20)
+                            else readUInt32(moovBytes, tStart + 12)
+                        } else if (tType == "mdia") {
+                            forEachChildBox(moovBytes, tStart, tEnd) { mType, mStart, mEnd ->
+                                if (mType == "mdhd" && mEnd - mStart >= 20) {
+                                    val v = moovBytes[mStart].toInt() and 0xFF
+                                    ts = if (v == 1 && mEnd - mStart >= 24) readUInt32(moovBytes, mStart + 20)
+                                    else readUInt32(moovBytes, mStart + 12)
+                                } else if (mType == "hdlr" && mEnd - mStart >= 12) {
+                                    val hType = String(moovBytes, mStart + 8, 4, Charsets.ISO_8859_1)
+                                    if (hType == "soun") isAudio = true
+                                }
+                            }
+                        }
+                    }
+                    if (tid > 0L && ts > 0L) {
+                        trackTimescales[tid] = ts
+                        if (isAudio && audioTrackId == null) audioTrackId = tid
+                    }
+                }
+            }
+        }
+
+        if (mehdDuration > 0L && mvhdTimescale > 0L) {
+            return (mehdDuration * 1000L) / mvhdTimescale
+        }
+
+        val targetTrackId = audioTrackId ?: trackTimescales.keys.firstOrNull() ?: return null
+        val targetTimescale = trackTimescales[targetTrackId] ?: return null
+        if (targetTimescale <= 0L) return null
+
+        val moofBoxes = boxes.filter { it.type == "moof" }
+        if (moofBoxes.isEmpty()) return null
+
+        var totalTicks = 0L
+        RandomAccessFile(file, "r").use { raf ->
+            for (moof in moofBoxes) {
+                if (moof.size > 4L * 1024L * 1024L) continue
+                val moofBytes = ByteArray(moof.size.toInt())
+                raf.seek(moof.offset)
+                raf.readFully(moofBytes)
+                forEachChildBox(moofBytes, moof.headerSize, moofBytes.size) { tType, tStart, tEnd ->
+                    if (tType == "traf") {
+                        var trafTrackId = -1L
+                        var defaultSampleDur = trexDefaultDurations[targetTrackId] ?: 0L
+                        val truns = ArrayList<Pair<Int, Int>>()
+                        forEachChildBox(moofBytes, tStart, tEnd) { cType, cStart, cEnd ->
+                            if (cType == "tfhd" && cEnd - cStart >= 8) {
+                                val flags = ((moofBytes[cStart + 1].toInt() and 0xFF) shl 16) or
+                                    ((moofBytes[cStart + 2].toInt() and 0xFF) shl 8) or
+                                    (moofBytes[cStart + 3].toInt() and 0xFF)
+                                trafTrackId = readUInt32(moofBytes, cStart + 4)
+                                var p = cStart + 8
+                                if ((flags and 0x000001) != 0) p += 8 // base-data-offset
+                                if ((flags and 0x000002) != 0) p += 4 // sample-description-index
+                                if ((flags and 0x000008) != 0 && p + 4 <= cEnd) {
+                                    defaultSampleDur = readUInt32(moofBytes, p)
+                                }
+                            } else if (cType == "trun") {
+                                truns.add(cStart to cEnd)
+                            }
+                        }
+                        if (trafTrackId == targetTrackId) {
+                            for ((rStart, rEnd) in truns) {
+                                if (rEnd - rStart < 8) continue
+                                val flags = ((moofBytes[rStart + 1].toInt() and 0xFF) shl 16) or
+                                    ((moofBytes[rStart + 2].toInt() and 0xFF) shl 8) or
+                                    (moofBytes[rStart + 3].toInt() and 0xFF)
+                                val sampleCount = readUInt32(moofBytes, rStart + 4).toInt().coerceAtMost(100_000)
+                                var p = rStart + 8
+                                if ((flags and 0x000001) != 0) p += 4 // data-offset
+                                if ((flags and 0x000004) != 0) p += 4 // first-sample-flags
+                                val hasDur = (flags and 0x000100) != 0
+                                val hasSize = (flags and 0x000200) != 0
+                                val hasFlags = (flags and 0x000400) != 0
+                                val hasCto = (flags and 0x000800) != 0
+                                if (!hasDur) {
+                                    totalTicks += sampleCount.toLong() * defaultSampleDur
+                                } else {
+                                    for (i in 0 until sampleCount) {
+                                        if (p + 4 > rEnd) break
+                                        totalTicks += readUInt32(moofBytes, p)
+                                        p += 4
+                                        if (hasSize) p += 4
+                                        if (hasFlags) p += 4
+                                        if (hasCto) p += 4
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return if (totalTicks > 0L) (totalTicks * 1000L) / targetTimescale else null
     }
 }

@@ -194,8 +194,7 @@ object LocalAudiobookImporter {
             AudiobookOriginKind.AUTHORED_AUDIOBOOK
         }
 
-        val maxChapterStartMs = parsed.chapters.maxOfOrNull { it.startTime100ns / 10_000L } ?: 0L
-        val durationMs = maxOf(parsed.durationMs ?: 0L, durationFallbackMs, maxChapterStartMs)
+        val durationMs = maxOf(parsed.durationMs ?: 0L, durationFallbackMs)
         if (durationMs <= 0L) warnings.add("missing_duration_metadata")
 
         val trackEntryPath = "OEBPS/media/track_000.m4b"
@@ -1311,12 +1310,25 @@ $navPoints  </navMap>
         else -> "image/jpeg"
     }
 
-    private fun escapeXml(s: String): String = s
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("'", "&apos;")
+    private fun escapeXml(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            when (ch) {
+                '&' -> sb.append("&amp;")
+                '<' -> sb.append("&lt;")
+                '>' -> sb.append("&gt;")
+                '"' -> sb.append("&quot;")
+                '\'' -> sb.append("&apos;")
+                else -> {
+                    val code = ch.code
+                    if (code == 0x09 || code == 0x0A || code == 0x0D || code >= 0x20) {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        return sb.toString()
+    }
 
     fun computeSha256(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")

@@ -324,6 +324,10 @@ object NarrationExporter {
 
             // 4. Package M4B metadata & chapter marks (`ftyp` M4B, `chpl`, `meta/ilst`).
             onProgress(Progress(request.chapters.size, request.chapters.size, request.bookTitle, Progress.Phase.PACKAGING))
+            if (cancelled.get()) {
+                val cleaned = destination.cleanupIncomplete()
+                return ExportResult.Cancelled(encoded.boundaries.size, request.chapters.size, cleaned)
+            }
             val profileTag = request.profile.profileTag()
             val voicesTag = request.profile.effectiveVoicesTag()
             val totalDurationMs = encoded.boundaries.lastOrNull()?.endMs ?: 0L
@@ -369,7 +373,12 @@ object NarrationExporter {
                     chapters = chapterMarks,
                     freeformTags = freeformTags,
                 ),
+                cancelled = cancelled,
             )
+            if (cancelled.get()) {
+                val cleaned = destination.cleanupIncomplete()
+                return ExportResult.Cancelled(encoded.boundaries.size, request.chapters.size, cleaned)
+            }
 
             // 5. Verify exact destination space before writing final M4B bytes.
             val finalSize = taggedM4b.length()
@@ -383,8 +392,16 @@ object NarrationExporter {
                 )
             }
 
+            if (cancelled.get()) {
+                val cleaned = destination.cleanupIncomplete()
+                return ExportResult.Cancelled(encoded.boundaries.size, request.chapters.size, cleaned)
+            }
             // 6. Stream staged M4B to SAF/file destination with per-chunk cancellation check.
             onProgress(Progress(request.chapters.size, request.chapters.size, request.bookTitle, Progress.Phase.WRITING))
+            if (cancelled.get()) {
+                val cleaned = destination.cleanupIncomplete()
+                return ExportResult.Cancelled(encoded.boundaries.size, request.chapters.size, cleaned)
+            }
             val outStream = try {
                 destination.openOutputStream().also { destinationOpened = true }
             } catch (e: IOException) {
